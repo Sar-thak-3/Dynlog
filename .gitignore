@@ -1,0 +1,17 @@
+# Build output
+/bin/
+/.bench-results/
+*.test
+*.out
+*.prof
+
+# DynLog event files
+*.jsonl
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+
+# Local notes
+/gaps.md

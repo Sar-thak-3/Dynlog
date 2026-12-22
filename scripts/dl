@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# dl — DynLog helper for trying DynLog on your own Go service.
+#
+#   dl build  [--output <mode>] <service-dir> [go-package] [include-regex]
+#                                                           build an instrumented binary; <mode> is where
+#                                                           events go: separate file (default) | stderr | stdout | <file>
+#   dl where                                                list instrumented files
+#   dl where  <folder>                                      list functions in a folder (e.g. services)
+#   dl where  <file>[:line]                                 list probe lines (line, function, variables)
+#   dl where  <function>                                    list probe lines of a function (name or regex)
+#   dl on     <file>:<line> [var1,var2,...] [rate]          start logging at that line
+#                                                           (rate: max events/sec for this line, default 100)
+#   dl off    <file>:<line>                                 stop logging at that line
+#   dl off-all                                              stop every active probe
+#   dl active                                               show active probes as file:line
+#   dl tail   [events-file]                                 follow the event file, pretty-printed
+#                                                           (asks the running service which file it writes)
+#   dl pretty                                               pretty-print events from stdin with file:line
+#   dl output [stderr|stdout|separate|<file>]               show or switch where events go, while running
+#
+# Environment:
+#   DYNLOG_MANIFEST  probe manifest (default: newest ./bin/*.dynlog.json)
+#   DYNLOG_URL       control endpoint (default: http://127.0.0.1:6069)
+#   DYNLOG_TOKEN     bearer token, if the service was started with one
+#   DYNLOG_EVENTS    event file for 'dl tail' (default: ./bin/dynlog-events.jsonl)
+set -euo pipefail
+
+DYNLOG_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST="${DYNLOG_MANIFEST:-}"
+EVENTS="${DYNLOG_EVENTS:-./bin/dynlog-events.jsonl}"
+if [[ -z "$MANIFEST" ]]; then
+  # No DYNLOG_MANIFEST: use the newest manifest in ./bin (what 'dl build' writes).
+  MANIFEST="$(ls -t ./bin/*.dynlog.json 2>/dev/null | head -n 1 || true)"
+fi
+URL="${DYNLOG_URL:-http://127.0.0.1:6069}"
+
+die() { echo "dl: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
+need jq
+
+auth_args() { if [[ -n "${DYNLOG_TOKEN:-}" ]]; then printf '%s\n' -H "Authorization: Bearer $DYNLOG_TOKEN"; fi; }
+manifest() {
+  [[ -n "$MANIFEST" ]] || die "no manifest in ./bin — run this from your service directory after 'dl build', or set DYNLOG_MANIFEST"
+  [[ -f "$MANIFEST" ]] || die "manifest not found: $MANIFEST (run 'dl build' or set DYNLOG_MANIFEST)"
+  echo "$MANIFEST"
+}
+
+# resolve <file>:<line> → prints "id<TAB>file<TAB>line<TAB>function<TAB>vars".
+# Uses the probe on that line, or else the next probe after it in the same file.
+resolve() {
+  local spec="$1" file line
+  file="${spec%:*}"; line="${spec##*:}"
+  [[ "$spec" == *:* && "$line" =~ ^[0-9]+$ ]] || die "expected <file>:<line>, got '$spec'"
+  local hit
+  hit="$(jq -r --arg f "$file" --argjson l "$line" '
+    [.probes[] | select((.file == $f) or (.file | endswith("/" + $f)))] as $p
+    | if ($p | length) == 0 then "NOFILE"
+      else ([$p[] | .file] | unique) as $files
+      | if ($files | length) > 1 then "AMBIGUOUS\t" + ($files | join(" "))
+        else ([$p[] | select(.line >= $l)] | sort_by(.line, .column) | first) as $hit
+        | if $hit == null then "NOLINE"
+          else "\($hit.id)\t\($hit.file)\t\($hit.line)\t\($hit.function)\t\([$hit.variables[].name] | join(","))"
+          end
+        end
+      end' "$(manifest)")"
+  case "$hit" in
+    NOFILE) die "no probes in a file matching '$file' (was it instrumented? check -include)";;
+    AMBIGUOUS*) die "'$file' matches several files: ${hit#*	} — give more of the path";;
+    NOLINE) die "no probe at or after line $line in $file";;
+  esac
+  if [[ "$(cut -f3 <<<"$hit")" != "$line" ]]; then
+    echo "note: line $line has no probe point; using the next one, line $(cut -f3 <<<"$hit")" >&2
+  fi
+  echo "$hit"
+}
+
+post() {
+  local body="$1" code
+  code="$(curl -sS -o /dev/stderr -w '%{http_code}' -X POST "$URL/v1/probes" \
+    -H 'Content-Type: application/json' $(auth_args) -d "$body")" \
+    || die "cannot reach $URL — is the service running with DYNLOG_ADDR set?"
+  [[ "$code" == 204 ]] || die "control endpoint answered HTTP $code"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  build)
+    need go
+    # dl build [--output stderr|stdout|separate|<file>] <service-dir> [go-package] [include-regex]
+    event_output=""
+    if [[ "${1:-}" == "--output" ]]; then
+      event_output="${2:?--output needs a value: stderr | stdout | separate | <file>}"; shift 2
+    fi
+    svc="${1:?usage: dl build [--output stderr|stdout|separate|<file>] <service-dir> [go-package] [include-regex]}"
+    pkg="${2:-./cmd/server}"; include="${3:-}"
+    svc="$(cd "$svc" && pwd)"
+    name="$(basename "$pkg")"
+    out="$svc/bin/$name-dynlog"
+    # dl's default is a separate event file next to the binary: a slow reader
+    # of that file can never slow the service down.
+    [[ -z "$event_output" ]] && event_output="$svc/bin/dynlog-events.jsonl"
+    # A workspace file outside the service lets the build resolve DynLog's
+    # runtime without editing the service's go.mod or go.sum.
+    work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+    svc_go="$(cd "$svc" && go mod edit -json | jq -r '.Go')"
+    printf 'go %s\n\nuse (\n\t%s\n\t%s\n)\n' "$svc_go" "$svc" "$DYNLOG_HOME" > "$work/go.work"
+    (cd "$DYNLOG_HOME" && go build -o "$work/dynlog" ./cmd/dynlog)
+    args=(build -o "$out" -output "$event_output")
+    [[ -n "$include" ]] && args+=(-include "$include")
+    (cd "$svc" && GOWORK="$work/go.work" "$work/dynlog" "${args[@]}" "$pkg")
+    echo
+    echo "Next (from $svc):"
+    echo "  terminal A:  DYNLOG_ADDR=127.0.0.1:6069 ./bin/$name-dynlog"
+    case "$event_output" in
+      stderr|stdout|shared)
+        echo "               (events are mixed into this terminal's output; add '2>&1 | dl pretty' to format them)";;
+      *)
+        echo "  terminal B:  dl tail          # events, pretty-printed";;
+    esac
+    echo "  terminal C:  dl where … / dl on … / dl off …   (dl output separate|stderr to switch while running)"
+    ;;
+
+  where)
+    spec="${1:-}"
+    m="$(manifest)"
+    # Lines of one probe: file:line  function  variables
+    lines() { sort -t: -k1,1 -k2,2n | column -t -s $'\t'; }
+    probe_lines='"\(.file):\(.line)\t\(.function)\t\([.variables[].name] | join(", "))"'
+    # Per function summary: file:first-line  function  N probes (lines a–b)
+    functions='group_by(.file + "|" + .function)[]
+      | (min_by(.line)) as $first | (max_by(.line)) as $last
+      | "\($first.file):\($first.line)\t\($first.function)\t\(length) probes (lines \($first.line)–\($last.line))"'
+
+    if [[ -z "$spec" ]]; then
+      # Everything: one line per instrumented file.
+      jq -r '.probes | group_by(.file)[]
+        | "\(.[0].file)\t\([.[].function] | unique | length) functions\t\(length) probes"' "$m" \
+        | sort | column -t -s $'\t'
+      echo "→ dl where <folder>   dl where <file>   dl where <function>" >&2
+      exit 0
+    fi
+
+    file="${spec%%:*}"; line=""; [[ "$spec" == *:* ]] && line="${spec##*:}"
+    # 1. A file (exact path or path suffix): every probe line in it.
+    out="$(jq -r --arg f "$file" --arg l "$line" '
+      .probes[] | select((.file == $f) or (.file | endswith("/" + $f)))
+      | select($l == "" or (.line == ($l | tonumber))) | '"$probe_lines" "$m")"
+    if [[ -n "$out" ]]; then lines <<<"$out"; exit 0; fi
+    [[ -n "$line" ]] && die "no probe at $spec"
+
+    # 2. A folder: one line per function, grouped by file.
+    dir="${spec%/}"
+    out="$(jq -r --arg d "$dir" '
+      [.probes[] | select((.file | startswith($d + "/")) or (.file | contains("/" + $d + "/")))] | '"$functions" "$m")"
+    if [[ -n "$out" ]]; then
+      lines <<<"$out"
+      echo "→ dl where <file> to see every line, or dl where <function> for one function" >&2
+      exit 0
+    fi
+
+    # 3. A function name (or regex), e.g. SignIn or "Auth\).Sign": its probe lines.
+    out="$(jq -r --arg fn "$spec" '.probes[] | select(.function | test($fn)) | '"$probe_lines" "$m" 2>/dev/null || true)"
+    if [[ -n "$out" ]]; then lines <<<"$out"; exit 0; fi
+    die "nothing matches '$spec' (not a file, folder or function in $(basename "$m")); run 'dl where' to list files"
+    ;;
+
+  on)
+    spec="${1:?usage: dl on <file>:<line> [var1,var2,...] [rate]}"; fields="${2:-}"; rate="${3:-0}"
+    [[ "$rate" =~ ^[0-9]+$ ]] || die "rate must be a whole number of events per second"
+    IFS=$'\t' read -r id file line fn vars <<<"$(resolve "$spec")"
+    if [[ -z "$fields" ]]; then
+      echo "warning: no variables given, so every variable in scope is captured: $vars" >&2
+      echo "         that can include passwords, tokens and config secrets. Prefer: dl on $file:$line var1,var2" >&2
+      body="{\"id\":$id,\"enabled\":true,\"rate\":$rate}"
+    else
+      IFS=',' read -ra want <<<"$fields"
+      for v in "${want[@]}"; do
+        [[ ",$vars," == *",$v,"* ]] || die "'$v' is not in scope at $file:$line. Available: $vars"
+      done
+      body="$(jq -cn --argjson id "$id" --arg f "$fields" --argjson r "$rate" '{id: $id, enabled: true, fields: ($f | split(",")), rate: $r}')"
+    fi
+    post "$body"
+    echo "ON  $file:$line  $fn  capturing: ${fields:-ALL ($vars)}  rate: $([[ $rate == 0 ]] && echo default || echo "$rate/s")"
+    ;;
+
+  off)
+    spec="${1:?usage: dl off <file>:<line>}"
+    IFS=$'\t' read -r id file line fn vars <<<"$(resolve "$spec")"
+    post "{\"id\":$id,\"enabled\":false}"
+    echo "OFF $file:$line  $fn"
+    ;;
+
+  off-all)
+    ids="$(curl -sS $(auth_args) "$URL/v1/probes" | jq -r '.active[].id')"
+    for id in $ids; do post "{\"id\":$id,\"enabled\":false}"; done
+    echo "turned off $(wc -w <<<"$ids" | tr -d ' ') probe(s)"
+    ;;
+
+  active)
+    curl -sS $(auth_args) "$URL/v1/probes" | jq -r --slurpfile m "$(manifest)" '
+      ($m[0].probes | map({key: (.id | tostring), value: .}) | from_entries) as $by
+      | "events written: \(.events_written // "?")  dropped (queue full): \(.dropped_events)  rate-limit hits: \(.rate_limited // "?")",
+        (.active[] | ($by[.id | tostring]) as $p
+          | "\($p.file // "?"):\($p.line // "?")\t\($p.function // "?")\t\(if .all_fields then "ALL" else (.fields | join(",")) end)\t\(if .rate then "\(.rate)/s" else "" end)")'
+    ;;
+
+  pretty)
+    # Pass every line through; decorate event lines with file:line.
+    # One jq process handles the whole stream (thousands of lines per second).
+    # Never exit early here: this sits in a pipe after the server, and if it
+    # exits the server dies of SIGPIPE on its next write.
+    manifest_file="/dev/null"
+    if [[ -n "$MANIFEST" && -f "$MANIFEST" ]]; then
+      manifest_file="$MANIFEST"
+    else
+      echo "dl pretty: no manifest found; events will show probe IDs instead of file:line" >&2
+    fi
+    exec jq -nrR --unbuffered --slurpfile m "$manifest_file" '
+      (($m[0].probes // []) | map({key: (.id | tostring), value: "\(.file):\(.line) \(.function)"}) | from_entries) as $by
+      | inputs as $line
+      | (if ($line | startswith("{\"type\":\"dynlog_event\"")) then ($line | fromjson?)
+         elif ($line | contains("DYNLOG_EVENT ")) then ($line | sub("^.*?DYNLOG_EVENT "; "") | fromjson?)
+         else null end) as $e
+      | if $e == null then $line
+        else "\u001b[36m▶ \($by[$e.probe_id | tostring] // "probe \($e.probe_id)")\u001b[0m  \($e.time)\n" + ($e.fields | tojson)
+        end'
+    ;;
+
+  output)
+    # dl output                          show where the running service writes events
+    # dl output stderr|stdout|separate|<file>   switch it, without restarting
+    if [[ -z "${1:-}" ]]; then
+      curl -sS $(auth_args) "$URL/v1/output" | jq -r '"\(.mode): \(.output)\(if .path then "  (" + .path + ")" else "" end)"' \
+        || die "cannot reach $URL — is the service running with DYNLOG_ADDR set?"
+      exit 0
+    fi
+    target="$1"
+    # A relative path means relative to *this* directory, not the service's.
+    case "$target" in stderr|stdout|shared|separate|/*) ;; *) target="$(pwd)/$target";; esac
+    curl -sS -f $(auth_args) -X POST "$URL/v1/output" -H 'Content-Type: application/json' \
+      -d "$(jq -cn --arg o "$target" '{output: $o}')" \
+      | jq -r '"events now go to \(.mode): \(.output)\(if .path then "  (" + .path + ")" else "" end)"' \
+      || die "switch failed (is the service running, and is the path writable?)"
+    ;;
+
+  tail)
+    # Follow DynLog's event file. Reading it can never slow the service down:
+    # if this reader stops, the service is unaffected.
+    file="${1:-}"
+    if [[ -z "$file" ]]; then
+      # Ask the running service where it writes; fall back to the default file.
+      info="$(curl -s -m 1 $(auth_args) "$URL/v1/output" 2>/dev/null || true)"
+      if [[ -n "$info" ]]; then
+        if [[ "$(jq -r .mode <<<"$info")" == "shared" ]]; then
+          die "the service writes events to its $(jq -r .output <<<"$info") (shared mode); watch that output, or run: dl output separate"
+        fi
+        file="$(jq -r .path <<<"$info")"
+      else
+        file="$EVENTS"
+      fi
+    fi
+    [[ -e "$file" ]] || : > "$file"
+    echo "following $file" >&2
+    tail -n "${DL_TAIL_LINES:-20}" -F "$file" | "${BASH_SOURCE[0]}" pretty
+    ;;
+
+  *)
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+    exit 2
+    ;;
+esac
