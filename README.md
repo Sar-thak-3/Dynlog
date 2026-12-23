@@ -33,7 +33,7 @@ You build your service once with `dynlog build` in place of `go build`. While it
 3. **When you switch a probe on** through a small HTTP API on localhost, that function starts taking its instrumented path. At that one line, the selected variables are encoded as JSON and handed to a background writer. The request goroutine never waits for output.
 
 ## Architecture
-![alt text](architecture.drawio.png)
+![alt text](docs/architecture.png)
 
 DynLog has three parts:
 
