@@ -13,13 +13,9 @@
 package runtime
 
 import (
-	"encoding/json"
 	"errors"
 	"log"
-	"net"
-	"net/http"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,13 +41,23 @@ const (
 type probeConfig struct {
 	allFields bool
 	fields    map[string]struct{}
-	rate      int64
+	// trusted holds the fields selected as "name!": the operator vouches that
+	// no other goroutine writes them, so their maps are read in full.
+	trusted map[string]struct{}
+	rate    int64
+	// ttl, if set, switches the probe off automatically after that long.
+	ttl time.Duration
+	// by names who switched the probe on, for the audit log and listings.
+	by string
 }
 
 type probeState struct {
 	id      uint64
 	config  probeConfig
 	limiter rateLimiter
+	since   time.Time
+	expires time.Time   // zero: no expiry
+	timer   *time.Timer // fires at expires; stopped when the probe is replaced or switched off
 }
 
 // Gate is the per-function switch the generated code checks on every call.
@@ -87,12 +93,24 @@ var (
 
 	defaultRate atomic.Int64
 	globalRate  atomic.Int64
+	// defaultTTL (DYNLOG_DEFAULT_TTL) applies to probes switched on without
+	// a ttl of their own. Zero: probes stay on until switched off.
+	defaultTTL time.Duration
 )
 
 func init() {
 	defaultRate.Store(envInt("DYNLOG_RATE", defaultProbeRate))
 	globalRate.Store(envInt("DYNLOG_GLOBAL_RATE", defaultGlobalRate))
+	if v := strings.TrimSpace(os.Getenv("DYNLOG_DEFAULT_TTL")); v != "" {
+		if ttl, err := time.ParseDuration(v); err == nil && ttl > 0 {
+			defaultTTL = ttl
+		} else {
+			log.Printf("DYNLOG: ignoring DYNLOG_DEFAULT_TTL=%q: want a positive duration such as 15m", v)
+		}
+	}
 	clock.Store(time.Now().Unix())
+	configureInstance()
+	configureAudit()
 	configureOutput()
 	loadInitialProbes()
 	startControlServer()
@@ -162,37 +180,76 @@ func SetProbeFields(id uint64, fields []string) error {
 }
 
 func setProbe(id uint64, fields []string, fieldsGiven bool, rate int64) error {
-	config := probeConfig{allFields: !fieldsGiven, rate: rate}
+	config, err := newProbeConfig(fields, fieldsGiven, rate, 0)
+	if err != nil {
+		return err
+	}
+	setProbeConfig(id, config)
+	return nil
+}
+
+// newProbeConfig validates an activation request. Fields ending in "!" are
+// trusted: their maps are read in full (see readMode).
+func newProbeConfig(fields []string, fieldsGiven bool, rate int64, ttl time.Duration) (*probeConfig, error) {
+	config := &probeConfig{allFields: !fieldsGiven, rate: rate, ttl: ttl}
 	if fieldsGiven {
 		if len(fields) == 0 {
-			return errors.New("at least one variable field must be selected")
+			return nil, errors.New("at least one variable field must be selected")
 		}
 		config.fields = make(map[string]struct{}, len(fields))
 		for _, field := range fields {
 			field = strings.TrimSpace(field)
-			if field == "" {
-				return errors.New("variable field names cannot be empty")
+			name, trusted := strings.CutSuffix(field, "!")
+			if name == "" {
+				return nil, errors.New("variable field names cannot be empty")
 			}
-			config.fields[field] = struct{}{}
+			config.fields[name] = struct{}{}
+			if trusted {
+				if config.trusted == nil {
+					config.trusted = map[string]struct{}{}
+				}
+				config.trusted[name] = struct{}{}
+			}
 		}
 	}
 	if rate < 0 {
-		return errors.New("rate must be positive (events per second)")
+		return nil, errors.New("rate must be positive (events per second)")
 	}
-	setProbeConfig(id, &config)
-	return nil
+	if ttl < 0 {
+		return nil, errors.New("ttl must be positive")
+	}
+	return config, nil
+}
+
+// probeInBinary reports whether a probe ID belongs to this binary. A probe ID
+// from another build's manifest matches nothing here.
+func probeInBinary(id uint64) bool {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	return probeOwner[id] != nil
 }
 
 func setProbeConfig(id uint64, config *probeConfig) {
 	registryMu.Lock()
 	defer registryMu.Unlock()
+	if previous := active[id]; previous != nil && previous.timer != nil {
+		previous.timer.Stop()
+	}
 	if config == nil {
 		delete(active, id)
 	} else {
 		if config.rate == 0 {
 			config.rate = defaultRate.Load()
 		}
-		active[id] = &probeState{id: id, config: *config}
+		if config.ttl == 0 {
+			config.ttl = defaultTTL
+		}
+		state := &probeState{id: id, config: *config, since: time.Now()}
+		if config.ttl > 0 {
+			state.expires = state.since.Add(config.ttl)
+			state.timer = time.AfterFunc(config.ttl, func() { expireProbe(state) })
+		}
+		active[id] = state
 		startBackground()
 	}
 	if registration := probeOwner[id]; registration != nil {
@@ -200,100 +257,28 @@ func setProbeConfig(id uint64, config *probeConfig) {
 	}
 }
 
-func startControlServer() {
-	addr := strings.TrimSpace(os.Getenv("DYNLOG_ADDR"))
-	if addr == "" {
-		return
-	}
-	// The MVP has no TLS or mTLS. Never expose its control API on a
-	// non-loopback interface, even when a bearer token is configured.
-	if !isLoopbackAddress(addr) {
-		log.Printf("DYNLOG: refusing non-loopback control listener; MVP control API is localhost-only")
-		return
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(stats())
-	})
-	mux.HandleFunc("GET /v1/probes", func(w http.ResponseWriter, _ *http.Request) {
-		registryMu.Lock()
-		list := make([]map[string]any, 0, len(active))
-		for id, state := range active {
-			fields := make([]string, 0, len(state.config.fields))
-			for name := range state.config.fields {
-				fields = append(fields, name)
-			}
-			sort.Strings(fields)
-			list = append(list, map[string]any{"id": id, "all_fields": state.config.allFields, "fields": fields, "rate": state.config.rate})
-		}
+// expireProbe switches a probe off when its TTL ends, unless it has been
+// switched on again since (then the newer activation has its own timer).
+func expireProbe(state *probeState) {
+	registryMu.Lock()
+	if active[state.id] != state {
 		registryMu.Unlock()
-		response := stats()
-		response["active"] = list
-		_ = json.NewEncoder(w).Encode(response)
-	})
-	mux.HandleFunc("POST /v1/probes", func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			ID      uint64   `json:"id"`
-			Enabled bool     `json:"enabled"`
-			Fields  []string `json:"fields"`
-			Rate    int64    `json:"rate"`
-		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request); err != nil || request.ID == 0 {
-			http.Error(w, "expected JSON {\"id\": <non-zero>, \"enabled\": true|false, \"fields\": [...], \"rate\": <events/sec>}", http.StatusBadRequest)
-			return
-		}
-		if !request.Enabled {
-			SetProbe(request.ID, false)
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if err := setProbe(request.ID, request.Fields, request.Fields != nil, request.Rate); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-
-	mux.HandleFunc("GET /v1/output", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(currentOutput.Load())
-	})
-	mux.HandleFunc("POST /v1/output", func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			Output string `json:"output"`
-		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request); err != nil || strings.TrimSpace(request.Output) == "" {
-			http.Error(w, "expected JSON {\"output\": \"stderr\" | \"stdout\" | \"separate\" | \"/path/to/events.jsonl\"}", http.StatusBadRequest)
-			return
-		}
-		target, err := SetOutput(request.Output)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(target)
-	})
-
-	handler := http.Handler(mux)
-	if token := os.Getenv("DYNLOG_TOKEN"); token != "" {
-		handler = tokenAuth(token, handler)
+		return
 	}
-	server := &http.Server{Addr: addr, Handler: http.TimeoutHandler(handler, 5*time.Second, "DynLog request timeout"), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
-	go func() {
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("DYNLOG: control server failed: %v", err)
-		}
-	}()
+	delete(active, state.id)
+	if registration := probeOwner[state.id]; registration != nil {
+		refreshGate(registration)
+	}
+	registryMu.Unlock()
+	writeAudit(auditRecord{Action: "probe_expired", Who: "ttl", ProbeID: state.id, TTL: state.config.ttl.String()})
 }
 
 func stats() map[string]any {
 	target := currentOutput.Load()
 	return map[string]any{
 		"status":          "ok",
+		"instance":        instanceName,
+		"build":           buildInfo(),
 		"output":          target.Spec,
 		"output_mode":     target.Mode,
 		"events_written":  eventsWritten.Load(),
@@ -303,26 +288,4 @@ func stats() map[string]any {
 		"probe_rate":      defaultRate.Load(),
 		"global_rate":     globalRate.Load(),
 	}
-}
-
-func tokenAuth(token string, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func isLoopbackAddress(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }

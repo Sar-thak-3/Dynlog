@@ -174,7 +174,7 @@ type account struct {
 
 func encodeForTest(v any) string {
 	nodes := maxEventNodes
-	return string(encodeValue(nil, v, maxValueBytes, &nodes))
+	return string(encodeValue(nil, v, maxValueBytes, &nodes, 0))
 }
 
 func TestEncodeValue(t *testing.T) {
@@ -189,7 +189,7 @@ func TestEncodeValue(t *testing.T) {
 	if strings.Contains(got, "secret") || strings.Contains(got, "password") {
 		t.Fatalf("unexported field leaked: %s", got)
 	}
-	for _, want := range []string{`"ID":7`, `"Name":"alice"`, `"CreatedAt":"2026-01-02T03:04:05Z"`, `"Err":"boom"`, `"Tags":{"x":1}`, `"Next":"<cycle>"`} {
+	for _, want := range []string{`"ID":7`, `"Name":"alice"`, `"CreatedAt":"2026-01-02T03:04:05Z"`, `"Err":"boom"`, `"Tags":{"$map":1}`, `"Next":"<cycle>"`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %s in %s", want, got)
 		}

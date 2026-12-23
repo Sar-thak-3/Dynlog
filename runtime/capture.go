@@ -123,6 +123,7 @@ func (c *Capture) start(probe *probeState) {
 	c.buf = time.Now().UTC().AppendFormat(c.buf, time.RFC3339Nano)
 	c.buf = append(c.buf, `","probe_id":`...)
 	c.buf = strconv.AppendUint(c.buf, probe.id, 10)
+	c.buf = append(c.buf, instanceField...)
 	c.buf = append(c.buf, `,"fields":{`...)
 }
 
@@ -149,9 +150,21 @@ func (c *Capture) Want(name string) bool {
 }
 
 // Add encodes one variable into the event if the operator selected it.
-func (c *Capture) Add(name string, value any) {
+func (c *Capture) Add(name string, value any) { c.add(name, value, 0) }
+
+// AddOwned is Add for a variable the compiler proved is a map (or other
+// value) created in this call and never handed to anything else, so no other
+// goroutine can be writing it: its top-level map is encoded in full.
+func (c *Capture) AddOwned(name string, value any) { c.add(name, value, modeOwnedTop) }
+
+func (c *Capture) add(name string, value any, mode readMode) {
 	if !c.Want(name) {
 		return
+	}
+	if c.probe.config.trusted != nil {
+		if _, ok := c.probe.config.trusted[name]; ok {
+			mode |= modeTrusted
+		}
 	}
 	start := len(c.buf)
 	if c.fields > 0 {
@@ -164,7 +177,7 @@ func (c *Capture) Add(name string, value any) {
 	if eventLimit := maxEventBytes - 16; limit > eventLimit {
 		limit = eventLimit
 	}
-	c.buf = encodeValue(c.buf, value, limit, &c.nodes)
+	c.buf = encodeValue(c.buf, value, limit, &c.nodes, mode)
 	if len(c.buf) > maxEventBytes-16 {
 		c.buf = c.buf[:start]
 		c.full = true

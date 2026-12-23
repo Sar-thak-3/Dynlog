@@ -8,11 +8,18 @@
 #   dl where  <folder>                                      list functions in a folder (e.g. services)
 #   dl where  <file>[:line]                                 list probe lines (line, function, variables)
 #   dl where  <function>                                    list probe lines of a function (name or regex)
-#   dl on     <file>:<line> [var1,var2,...] [rate]          start logging at that line
-#                                                           (rate: max events/sec for this line, default 100)
+#   dl on     <file>:<line> [var1,var2,...] [rate] [--ttl 15m]
+#                                                           start logging at that line
+#                                                           (rate: max events/sec for this line, default 100;
+#                                                            --ttl: switch it off by itself after that long)
+#                                                           maps show only their size unless DynLog knows they
+#                                                           are safe to read; 'name!' = "not shared, show it all"
 #   dl off    <file>:<line>                                 stop logging at that line
 #   dl off-all                                              stop every active probe
 #   dl active                                               show active probes as file:line
+#   dl pending                                              show probe requests waiting for approval
+#   dl approve <file>:<line>                                approve a pending request (a second admin)
+#   dl reject  <file>:<line>                                reject a pending request
 #   dl tail   [events-file]                                 follow the event file, pretty-printed
 #                                                           (asks the running service which file it writes)
 #   dl pretty                                               pretty-print events from stdin with file:line
@@ -20,8 +27,11 @@
 #
 # Environment:
 #   DYNLOG_MANIFEST  probe manifest (default: newest ./bin/*.dynlog.json)
-#   DYNLOG_URL       control endpoint (default: http://127.0.0.1:6069)
+#   DYNLOG_URL       control endpoint (default: http://127.0.0.1:6069); several, comma-separated,
+#                    to run every command on each server (e.g. one per pod)
 #   DYNLOG_TOKEN     bearer token, if the service was started with one
+#   DYNLOG_CACERT    CA certificate to verify an https:// control endpoint
+#   DYNLOG_CERT, DYNLOG_KEY   client certificate and key, for mutual TLS
 #   DYNLOG_EVENTS    event file for 'dl tail' (default: ./bin/dynlog-events.jsonl)
 set -euo pipefail
 
@@ -32,13 +42,50 @@ if [[ -z "$MANIFEST" ]]; then
   # No DYNLOG_MANIFEST: use the newest manifest in ./bin (what 'dl build' writes).
   MANIFEST="$(ls -t ./bin/*.dynlog.json 2>/dev/null | head -n 1 || true)"
 fi
-URL="${DYNLOG_URL:-http://127.0.0.1:6069}"
+IFS=',' read -ra URLS <<<"${DYNLOG_URL:-http://127.0.0.1:6069}"
+URL="${URLS[0]}"
 
 die() { echo "dl: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
 need jq
 
-auth_args() { if [[ -n "${DYNLOG_TOKEN:-}" ]]; then printf '%s\n' -H "Authorization: Bearer $DYNLOG_TOKEN"; fi; }
+# Options for every call to the control API: token, TLS, client certificate.
+CURL_OPTS=(-sS -m 5)
+[[ -n "${DYNLOG_TOKEN:-}" ]] && CURL_OPTS+=(-H "Authorization: Bearer $DYNLOG_TOKEN")
+[[ -n "${DYNLOG_CACERT:-}" ]] && CURL_OPTS+=(--cacert "$DYNLOG_CACERT")
+if [[ -n "${DYNLOG_CERT:-}" ]]; then
+  CURL_OPTS+=(--cert "$DYNLOG_CERT" --key "${DYNLOG_KEY:?set DYNLOG_KEY with DYNLOG_CERT}")
+fi
+
+# api <url> <method> <path> [json-body] → sets CODE and BODY; never exits.
+api() {
+  local url="$1" method="$2" path="$3" out
+  local args=("${CURL_OPTS[@]}" -w $'\n%{http_code}' -X "$method" "$url$path")
+  [[ $# -ge 4 ]] && args+=(-H 'Content-Type: application/json' -d "$4")
+  if out="$(curl "${args[@]}" 2>&1)"; then
+    CODE="${out##*$'\n'}"; BODY="${out%$'\n'*}"
+  else
+    out="$(tr '\n' ' ' <<<"${out%$'\n'*}")"
+    CODE="000"; BODY="${out:-cannot reach $url} (is the service running with DYNLOG_ADDR set, and do its TLS settings match DYNLOG_CACERT / DYNLOG_CERT?)"
+  fi
+}
+
+# each <method> <path> [body]: runs one call on every server in DYNLOG_URL and
+# prints one line per server. Returns non-zero if any server failed.
+each() {
+  local failed=0 u label
+  for u in "${URLS[@]}"; do
+    api "$u" "$@"
+    label="$u"
+    case "$CODE" in
+      204) echo "  ok        $label";;
+      202) echo "  pending   $label  (waiting for approval: a second admin runs 'dl approve')";;
+      2*)  echo "  ok        $label";;
+      *)   echo "  FAILED    $label  HTTP $CODE: $(tr '\n' ' ' <<<"$BODY")"; failed=1;;
+    esac
+  done
+  return "$failed"
+}
 manifest() {
   [[ -n "$MANIFEST" ]] || die "no manifest in ./bin — run this from your service directory after 'dl build', or set DYNLOG_MANIFEST"
   [[ -f "$MANIFEST" ]] || die "manifest not found: $MANIFEST (run 'dl build' or set DYNLOG_MANIFEST)"
@@ -74,13 +121,7 @@ resolve() {
   echo "$hit"
 }
 
-post() {
-  local body="$1" code
-  code="$(curl -sS -o /dev/stderr -w '%{http_code}' -X POST "$URL/v1/probes" \
-    -H 'Content-Type: application/json' $(auth_args) -d "$body")" \
-    || die "cannot reach $URL — is the service running with DYNLOG_ADDR set?"
-  [[ "$code" == 204 ]] || die "control endpoint answered HTTP $code"
-}
+post() { each POST /v1/probes "$1"; }
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
@@ -125,7 +166,7 @@ case "$cmd" in
     m="$(manifest)"
     # Lines of one probe: file:line  function  variables
     lines() { sort -t: -k1,1 -k2,2n | column -t -s $'\t'; }
-    probe_lines='"\(.file):\(.line)\t\(.function)\t\([.variables[].name] | join(", "))"'
+    probe_lines='"\(.file):\(.line)\t\(.function)\t\([.variables[] | .name + (if .owned then " (owned)" else "" end)] | join(", "))"'
     # Per function summary: file:first-line  function  N probes (lines a–b)
     functions='group_by(.file + "|" + .function)[]
       | (min_by(.line)) as $first | (max_by(.line)) as $last
@@ -165,43 +206,95 @@ case "$cmd" in
     ;;
 
   on)
-    spec="${1:?usage: dl on <file>:<line> [var1,var2,...] [rate]}"; fields="${2:-}"; rate="${3:-0}"
+    spec="${1:?usage: dl on <file>:<line> [var1,var2,...] [rate] [--ttl 15m]}"; shift
+    ttl=""; positional=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --ttl) ttl="${2:?--ttl needs a duration such as 30s, 15m or 2h}"; shift 2;;
+        --ttl=*) ttl="${1#--ttl=}"; shift;;
+        *) positional+=("$1"); shift;;
+      esac
+    done
+    fields="${positional[0]:-}"; rate="${positional[1]:-0}"
     [[ "$rate" =~ ^[0-9]+$ ]] || die "rate must be a whole number of events per second"
     IFS=$'\t' read -r id file line fn vars <<<"$(resolve "$spec")"
     if [[ -z "$fields" ]]; then
       echo "warning: no variables given, so every variable in scope is captured: $vars" >&2
       echo "         that can include passwords, tokens and config secrets. Prefer: dl on $file:$line var1,var2" >&2
-      body="{\"id\":$id,\"enabled\":true,\"rate\":$rate}"
     else
       IFS=',' read -ra want <<<"$fields"
       for v in "${want[@]}"; do
-        [[ ",$vars," == *",$v,"* ]] || die "'$v' is not in scope at $file:$line. Available: $vars"
+        [[ ",$vars," == *",${v%!},"* ]] || die "'${v%!}' is not in scope at $file:$line. Available: $vars"
       done
-      body="$(jq -cn --argjson id "$id" --arg f "$fields" --argjson r "$rate" '{id: $id, enabled: true, fields: ($f | split(",")), rate: $r}')"
+      if [[ "$fields" == *"!"* ]]; then
+        echo "warning: 'name!' reads every map inside that variable without protection." >&2
+        echo "         If another goroutine writes one of those maps at the same moment, the service crashes." >&2
+        echo "         Use it only for values this request owns, or on lines that hold the lock guarding them." >&2
+      fi
     fi
+    body="$(jq -cn --argjson id "$id" --arg f "$fields" --argjson r "$rate" --arg ttl "$ttl" \
+      '{id: $id, enabled: true, rate: $r}
+       + (if $f != "" then {fields: ($f | split(","))} else {} end)
+       + (if $ttl != "" then {ttl: $ttl} else {} end)')"
+    echo "ON  $file:$line  $fn  capturing: ${fields:-ALL ($vars)}  rate: $([[ $rate == 0 ]] && echo default || echo "$rate/s")${ttl:+  ttl: $ttl}"
     post "$body"
-    echo "ON  $file:$line  $fn  capturing: ${fields:-ALL ($vars)}  rate: $([[ $rate == 0 ]] && echo default || echo "$rate/s")"
     ;;
 
   off)
     spec="${1:?usage: dl off <file>:<line>}"
     IFS=$'\t' read -r id file line fn vars <<<"$(resolve "$spec")"
-    post "{\"id\":$id,\"enabled\":false}"
     echo "OFF $file:$line  $fn"
+    post "{\"id\":$id,\"enabled\":false}"
     ;;
 
   off-all)
-    ids="$(curl -sS $(auth_args) "$URL/v1/probes" | jq -r '.active[].id')"
-    for id in $ids; do post "{\"id\":$id,\"enabled\":false}"; done
-    echo "turned off $(wc -w <<<"$ids" | tr -d ' ') probe(s)"
+    failed=0
+    for u in "${URLS[@]}"; do
+      api "$u" GET /v1/probes
+      [[ "$CODE" == 200 ]] || { echo "  FAILED    $u  HTTP $CODE: $BODY"; failed=1; continue; }
+      n=0
+      for id in $(jq -r '.active[].id' <<<"$BODY"); do
+        api "$u" POST /v1/probes "{\"id\":$id,\"enabled\":false}"
+        [[ "$CODE" == 204 ]] && n=$((n + 1))
+      done
+      echo "  ok        $u  turned off $n probe(s)"
+    done
+    exit "$failed"
     ;;
 
   active)
-    curl -sS $(auth_args) "$URL/v1/probes" | jq -r --slurpfile m "$(manifest)" '
-      ($m[0].probes | map({key: (.id | tostring), value: .}) | from_entries) as $by
-      | "events written: \(.events_written // "?")  dropped (queue full): \(.dropped_events)  rate-limit hits: \(.rate_limited // "?")",
-        (.active[] | ($by[.id | tostring]) as $p
-          | "\($p.file // "?"):\($p.line // "?")\t\($p.function // "?")\t\(if .all_fields then "ALL" else (.fields | join(",")) end)\t\(if .rate then "\(.rate)/s" else "" end)")'
+    m="$(manifest)"
+    for u in "${URLS[@]}"; do
+      api "$u" GET /v1/probes
+      [[ "$CODE" == 200 ]] || { echo "$u: HTTP $CODE: $BODY"; continue; }
+      jq -r --slurpfile m "$m" '
+        ($m[0].probes | map({key: (.id | tostring), value: .}) | from_entries) as $by
+        | "\(.instance // "?")  events written: \(.events_written // "?")  dropped (queue full): \(.dropped_events)  rate-limit hits: \(.rate_limited // "?")",
+          (.active[] | ($by[.id | tostring]) as $p
+            | "  \($p.file // "?"):\($p.line // "?")\t\($p.function // "?")\t\(if .all_fields then "ALL" else (.fields | join(",")) end)\t\(if .rate then "\(.rate)/s" else "" end)\t\(if .expires_in then "expires in \(.expires_in)" else "no expiry" end)\t\(.by // "")")' <<<"$BODY"
+    done
+    ;;
+
+  pending)
+    m="$(manifest)"
+    for u in "${URLS[@]}"; do
+      api "$u" GET /v1/approvals
+      [[ "$CODE" == 200 ]] || { echo "$u: HTTP $CODE: $BODY"; continue; }
+      jq -r --arg u "$u" --slurpfile m "$m" '
+        ($m[0].probes | map({key: (.id | tostring), value: .}) | from_entries) as $by
+        | if (.pending | length) == 0 then "\($u): nothing waiting" else
+            (.pending[] | ($by[.id | tostring]) as $p
+              | "\($u)  \($p.file // "?"):\($p.line // "?")\t\($p.function // "?")\tby \(.requested_by)\t\(if .fields then (.fields | join(",")) else "ALL" end)\t\(.ttl // "")")
+          end' <<<"$BODY"
+    done
+    ;;
+
+  approve|reject)
+    spec="${1:?usage: dl $cmd <file>:<line>}"
+    IFS=$'\t' read -r id file line fn vars <<<"$(resolve "$spec")"
+    decision=true; [[ "$cmd" == reject ]] && decision=false
+    echo "$(tr '[:lower:]' '[:upper:]' <<<"$cmd") $file:$line  $fn"
+    each POST /v1/approvals "{\"id\":$id,\"approve\":$decision}"
     ;;
 
   pretty)
@@ -222,7 +315,7 @@ case "$cmd" in
          elif ($line | contains("DYNLOG_EVENT ")) then ($line | sub("^.*?DYNLOG_EVENT "; "") | fromjson?)
          else null end) as $e
       | if $e == null then $line
-        else "\u001b[36m▶ \($by[$e.probe_id | tostring] // "probe \($e.probe_id)")\u001b[0m  \($e.time)\n" + ($e.fields | tojson)
+        else "\u001b[36m▶ \($by[$e.probe_id | tostring] // "probe \($e.probe_id)")\u001b[0m  \($e.time)\(if $e.instance then "  @" + $e.instance else "" end)\n" + ($e.fields | tojson)
         end'
     ;;
 
@@ -230,17 +323,18 @@ case "$cmd" in
     # dl output                          show where the running service writes events
     # dl output stderr|stdout|separate|<file>   switch it, without restarting
     if [[ -z "${1:-}" ]]; then
-      curl -sS $(auth_args) "$URL/v1/output" | jq -r '"\(.mode): \(.output)\(if .path then "  (" + .path + ")" else "" end)"' \
-        || die "cannot reach $URL — is the service running with DYNLOG_ADDR set?"
+      for u in "${URLS[@]}"; do
+        api "$u" GET /v1/output
+        [[ "$CODE" == 200 ]] || { echo "$u: HTTP $CODE: $BODY"; continue; }
+        jq -r --arg u "$u" '"\($u)  \(.mode): \(.output)\(if .path then "  (" + .path + ")" else "" end)"' <<<"$BODY"
+      done
       exit 0
     fi
     target="$1"
     # A relative path means relative to *this* directory, not the service's.
     case "$target" in stderr|stdout|shared|separate|/*) ;; *) target="$(pwd)/$target";; esac
-    curl -sS -f $(auth_args) -X POST "$URL/v1/output" -H 'Content-Type: application/json' \
-      -d "$(jq -cn --arg o "$target" '{output: $o}')" \
-      | jq -r '"events now go to \(.mode): \(.output)\(if .path then "  (" + .path + ")" else "" end)"' \
-      || die "switch failed (is the service running, and is the path writable?)"
+    echo "switching event output to $target"
+    each POST /v1/output "$(jq -cn --arg o "$target" '{output: $o}')"
     ;;
 
   tail)
@@ -249,7 +343,9 @@ case "$cmd" in
     file="${1:-}"
     if [[ -z "$file" ]]; then
       # Ask the running service where it writes; fall back to the default file.
-      info="$(curl -s -m 1 $(auth_args) "$URL/v1/output" 2>/dev/null || true)"
+      [[ ${#URLS[@]} -gt 1 ]] && echo "note: several servers in DYNLOG_URL; each writes its own event file. Following $URL's." >&2
+      api "$URL" GET /v1/output; info=""
+      [[ "$CODE" == 200 ]] && info="$BODY"
       if [[ -n "$info" ]]; then
         if [[ "$(jq -r .mode <<<"$info")" == "shared" ]]; then
           die "the service writes events to its $(jq -r .output <<<"$info") (shared mode); watch that output, or run: dl output separate"

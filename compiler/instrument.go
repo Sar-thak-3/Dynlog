@@ -23,6 +23,10 @@ import (
 type Variable struct {
 	Name string `json:"name"`
 	Type string `json:"type,omitempty"`
+	// Owned: the variable holds a value created in this call that nothing
+	// else can reach, so its map is captured in full. Other maps are
+	// captured as their length only (see ownedVariables).
+	Owned bool `json:"owned,omitempty"`
 }
 
 type Probe struct {
@@ -97,6 +101,8 @@ func InstrumentFile(filename string, src []byte, opts Options) (Result, error) {
 			newDecls = append(newDecls, decl)
 			continue
 		}
+
+		markOwnedVariables(fn, traced.Body, functionProbes)
 
 		// Name previously unnamed parameters only when probes were actually
 		// generated; this lets the wrapper forward arguments to its traced copy.
@@ -565,6 +571,38 @@ func makeProbe(stmt ast.Stmt, vars []string, function, filename string, fset *to
 	// off) costs no function call even inside a hot loop.
 	on := &ast.CallExpr{Fun: selector(stateVar, "On"), Args: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(index)}}}
 	return probe, &ast.IfStmt{Cond: on, Body: &ast.BlockStmt{List: []ast.Stmt{capture}}}
+}
+
+// markOwnedVariables switches the capture of owned variables (see
+// ownedVariables) from Add to AddOwned, and marks them in the manifest. fn is
+// the original function, analysed before any generated code is added to it.
+func markOwnedVariables(fn *ast.FuncDecl, traced *ast.BlockStmt, probes []Probe) {
+	owned := ownedVariables(fn)
+	if len(owned) == 0 {
+		return
+	}
+	for i := range probes {
+		for j := range probes[i].Variables {
+			probes[i].Variables[j].Owned = owned[probes[i].Variables[j].Name]
+		}
+	}
+	ast.Inspect(traced, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 2 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Add" {
+			return true
+		}
+		if x, ok := sel.X.(*ast.Ident); !ok || x.Name != captureVar {
+			return true
+		}
+		if name, ok := call.Args[1].(*ast.Ident); ok && owned[name.Name] {
+			sel.Sel = ast.NewIdent("AddOwned")
+		}
+		return true
+	})
 }
 
 func probeID(file, function string, line, col int) uint64 {
