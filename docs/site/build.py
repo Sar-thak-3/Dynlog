@@ -85,7 +85,9 @@ def render_list(lines):
 
 
 def render_table(lines):
-    rows = [[c.strip() for c in l.strip().strip("|").split("|")] for l in lines]
+    # "\|" is a literal pipe inside a cell.
+    rows = [[c.strip().replace("\x01", "|") for c in l.strip().replace("\\|", "\x01").strip("|").split("|")]
+            for l in lines]
     head, body = rows[0], rows[2:]
     out = ['<div class="table"><table><thead><tr>']
     out += ["<th>" + inline(c) + "</th>" for c in head]
@@ -193,6 +195,7 @@ You build your service once with `dynlog build` instead of `go build`. While it 
 <a class="card" href="dl.html"><strong>The dl helper</strong><span>Find probe lines, switch them on and off, read events.</span></a>
 <a class="card" href="fleet.html"><strong>Many servers and AWS</strong><span>Every pod, including new ones, through one shared probe list.</span></a>
 <a class="card" href="security.html"><strong>Security</strong><span>TLS, users and roles, approvals, audit log, TTLs.</span></a>
+<a class="card" href="benchmarks.html"><strong>Benchmarks</strong><span>Normal vs DynLog build on a real service, side by side, with a video.</span></a>
 <a class="card" href="reference.html"><strong>Reference</strong><span>Every flag, setting, endpoint and file format.</span></a>
 </div>
 
@@ -227,16 +230,25 @@ dl off services/auth.go:71
 
 ## What it costs
 
-Measured on a real Gin + GORM + Postgres service on a developer laptop, with **all 9,588 of its probes switched on** under HTTP load:
+A normal build and a DynLog build of a real Gin + GORM + PostgreSQL service ran side by side, each receiving 1,000 requests/s at the same time ([full results and video](benchmarks.html)):
+
+| State of the DynLog build | p50 | p99 | CPU |
+|---|---|---|---|
+| all probes off | +0.0% | +0.4% | +0.0% |
+| one probe on, capturing every request | +24 µs | +0.2% | +7.5% |
+| all 9,588 probes on (stress test) | +0.4% | +187% | +15% |
+| binary size, stripped | | | +0.6% for one area, +34.5% for every function |
+
+Earlier optimization work on the same service, with **all 9,588 probes switched on** under maximum load:
 
 | | Before optimization | Now |
 |---|---|---|
 | Throughput, all probes on | about 400 req/s (37× slower) | about 15,500 req/s (same as a normal build) |
 | Encoding one event | 2,943 ns, 74 allocations | about 320 ns, 1 allocation |
 | Inactive probe in a loop | | about 0.4 ns per iteration |
-| Binary size (stripped, every function instrumented) | +52% | +28% |
+| Binary size (stripped, every function instrumented) | +52% | +34.5% |
 
-See [What it costs](architecture.html#what-it-costs) for what each number means.
+See [What it costs](architecture.html#what-it-costs) for what each number means, and [Benchmarks](benchmarks.html) for a side-by-side latency test on a real service, with a video.
 ''')
 
 page("getting-started.html", "Getting started", "Introduction", r'''
@@ -325,7 +337,7 @@ DYNLOG_ADDR=127.0.0.1:6069 ./bin/api
 **4. Switch on a probe** with [the dl helper](dl.html) (next section) or `curl`.
 
 > [!TIP]
-> Start with `-include` on the packages you're investigating. Instrumenting everything works, but it makes the binary larger (about +28% when every function is instrumented).
+> Start with `-include` on the packages you're investigating. Instrumenting everything works, but it makes the binary larger (+34.5% stripped when every function of a real service was instrumented, +0.6% for one area).
 
 ## Install the dl helper
 
@@ -592,9 +604,9 @@ The output is chosen at build time (`dynlog build -output=`), at start-up (`DYNL
 | Inactive probe inside a function with an active probe | an inlined slice index and compare, no call |
 | Active probe over its rate limit, or a full queue | a few atomic loads; nothing evaluated or encoded |
 | Active probe within its limit | the selected variables are encoded once (about 320 ns for a typical struct) |
-| Binary size | up to about +28% stripped, with every function instrumented |
+| Binary size | +0.6% stripped for one area with `-include`; +34.5% with every function instrumented |
 
-Measured on a real Gin + GORM + Postgres service with all 9,588 probes switched on: about 15,500 requests/s, the same as a normal build, because rate limits keep the output bounded. These numbers come from one machine and one service, not a guarantee; see [Benchmarks](reference.html#benchmarks) to measure your own.
+Measured on a real Gin + GORM + Postgres service with all 9,588 probes switched on: about 15,500 requests/s, the same as a normal build, because rate limits keep the output bounded. These numbers come from one machine and one service, not a guarantee. See [Benchmarks](benchmarks.html) for a side-by-side latency test with a video, and to measure your own.
 
 ## Repository layout
 
@@ -1365,6 +1377,10 @@ Type names are best effort: each file is type-checked on its own, so some types 
 
 ## Benchmarks
 
+**On your own service:** see [Benchmarks](benchmarks.html#run-it-on-your-service). The tools in `bench/` run a normal and a DynLog build side by side, record the live latency dashboard to MP4, and render every metric as an image.
+
+**Tests and microbenchmarks:**
+
 ```bash
 go test ./... && go test -race ./... && go vet ./...
 bash ./scripts/smoke.sh          # end to end; needs curl and jq
@@ -1381,6 +1397,133 @@ benchstat baseline.txt selective.txt
 ```
 
 Microbenchmarks aren't enough to validate a service: run it under representative concurrent load and compare throughput and p50/p95/p99 latency.
+''')
+
+page("benchmarks.html", "Benchmarks", "Reference", r'''
+# Benchmarks
+
+A normal build and a DynLog build of the same real service ran **side by side, at the same time**, each receiving the same 1,000 requests per second. The DynLog build had every function instrumented (9,588 probes compiled in), the worst case for the cost when probes are off.
+
+| | |
+|---|---|
+| Service | collegefest-crm-backend: Gin, GORM, PostgreSQL |
+| Request | `GET /api/v1/events`: JWT session check, two queries, an 8.2 KB JSON response (20 events) |
+| Machine | Apple M4, 10 cores, 16 GB, macOS; Go 1.26.0; local PostgreSQL |
+| Load | 1,000 requests/s to each build at a fixed rate; latency measured from each request's scheduled send time |
+| Requests | 450,000 in total, 0 errors |
+
+## The recording
+
+Real time, 3 minutes 44 seconds. Blue is the normal build, orange the DynLog build. The bar at the top shows the phase; the log on the right shows the command that started it.
+
+<video controls preload="metadata" poster="benchmarks/poster.jpg" src="benchmarks/latency-live.mp4" style="width:100%;border:1px solid var(--border);border-radius:8px"></video>
+
+## Results
+
+| Phase (60 s / 60 s / 45 s) | p50 | p99 | CPU | Memory |
+|---|---|---|---|---|
+| **All probes off** | 0.473 → 0.473 ms (+0.0%) | 1.367 → 1.373 ms (+0.4%) | 48.7% → 48.7% | 72 → 71 MB |
+| **One probe on, capturing every request** (60,000 events of 8.7 KB) | 0.469 → 0.493 ms (+24 µs) | 1.465 → 1.468 ms (+0.2%) | 49.1% → 52.8% | 74 → 74 MB |
+| **All 9,588 probes on** (stress test) | 0.472 → 0.474 ms (+0.4%) | 2.175 → 6.240 ms (+187%) | 49.1% → 56.4% | 71 → 77 MB |
+
+- **Probes off, the state a service spends almost all its time in, costs nothing measurable.**
+- **One probe capturing every request** adds about 24 µs per request and 37 µs of CPU per captured 8.7 KB event. At the default rate limit (100 events/s), that's under 0.4% of one core.
+- **Every probe on at once** is a stress test, not a way to use DynLog: every function on the request path takes its instrumented copy and the output runs at the global limit of 2,000 events/s. The median stays the same, the tail grows, and nothing fails.
+- After the stress phase, both builds return to identical latency. The DynLog process keeps about 10 MB more memory for a while, as Go returns freed memory to the OS slowly.
+
+<figure><a href="benchmarks/metrics.png"><img src="benchmarks/metrics.png" alt="Every metric per phase for the normal and DynLog builds: requests, errors, mean, p50, p75, p90, p95, p99, p99.9, max, CPU and memory; plus binary size and build time"></a><figcaption>Every metric per phase, plus binary size and build time. Click to enlarge.</figcaption></figure>
+
+## Binary size and build time
+
+| Build | Binary | Stripped (`-s -w`) | Probes | Manifest | Build, empty cache | Rebuild, no change |
+|---|---|---|---|---|---|---|
+| Normal `go build` | 41.4 MB | 28.4 MB | | | 10.1 s | 0.17 s |
+| DynLog, one area (`-include 'ListMyEvents\|ListMine'`) | 41.7 MB (+0.6%) | 28.6 MB (+0.6%) | 24 | 22 KB | 11.1 s | 1.10 s |
+| DynLog, every function (1,054 functions) | 55.2 MB (+33.2%) | 38.2 MB (+34.5%) | 9,588 | 8.9 MB | 15.2 s | 1.82 s |
+
+Rebuilds take longer because DynLog parses and type-checks your code on every build. The compiled packages themselves are cached as usual.
+
+## How to read it
+
+- **Both builds shared the machine on purpose.** Database pauses and OS scheduling hit both in the same seconds; in the video they show as spikes on both lines at once. The comparison is between the two lines.
+- **p99.9 and max** come from those shared pauses, so they vary from run to run. Compare builds on p50 to p99.
+- **Absolute numbers depend on the machine.** Compare percentages.
+
+## Run it on your service
+
+The tools live in [bench/](https://github.com/Sar-thak-3/Dynlog/tree/main/bench) and need Go, Node 22+, Python 3, Chrome and ffmpeg. None of them needs extra packages.
+
+| Tool | Does |
+|---|---|
+| `bench/loadgen` | sends a fixed rate of requests to each build at once, measures latency from each request's scheduled send time, samples CPU and memory, runs a command when each phase starts, and serves the live dashboard on `127.0.0.1:9999` |
+| `bench/record.mjs` | records that dashboard to MP4 in real time with headless Chrome and ffmpeg |
+| `bench/report.py` | turns the results into `metrics.png`, `report.html` and `README.md` |
+
+**1. Build both binaries from the same source.** A `go.work` file that includes your DynLog checkout means the service's `go.mod` isn't touched:
+
+```bash
+cd ~/src/my-service
+go build -o /tmp/bench/normal ./cmd/server
+printf 'go 1.24\n\nuse (\n\t%s\n\t%s\n)\n' "$PWD" ~/src/dynlog > /tmp/bench/go.work
+(cd ~/src/dynlog && go build -o /tmp/bench/dynlog ./cmd/dynlog)
+GOWORK=/tmp/bench/go.work /tmp/bench/dynlog build -o /tmp/bench/dynlog-full -output /tmp/bench/events.jsonl ./cmd/server
+```
+
+Add `-ldflags='-s -w'` builds for stripped sizes, and an `-include` build for the one-area case.
+
+**2. Start both side by side** with the same settings. The DynLog build reads a probe list file, so a phase can switch every probe on at once:
+
+```bash
+echo '{"probes":[]}' > /tmp/bench/probes.json
+jq '{probes:[.probes[]|{id}]}' /tmp/bench/dynlog-full.dynlog.json > /tmp/bench/all-probes.json
+HTTP_ADDR=127.0.0.1:8081 /tmp/bench/normal > /tmp/bench/normal.log 2>&1 & echo $! > /tmp/bench/normal.pid
+HTTP_ADDR=127.0.0.1:8082 DYNLOG_ADDR=127.0.0.1:6070 \
+  DYNLOG_PROBES_SOURCE=/tmp/bench/probes.json DYNLOG_PROBES_POLL=1s \
+  /tmp/bench/dynlog-full > /tmp/bench/dynlog.log 2>&1 & echo $! > /tmp/bench/dynlog.pid
+```
+
+**3. Find a sustainable rate.** Run 10-second tests at rising rates and pick about half the rate where the normal build's p99 starts to climb:
+
+```bash
+go run ./bench/loadgen -target normal=http://127.0.0.1:8081 -target dynlog=http://127.0.0.1:8082 \
+  -path /api/v1/things -header "Authorization: Bearer $TOKEN" -rate 1000 -warmup 3s -phase 'probe=10s' -out /tmp/bench/probe
+jq '.summary[] | {target, p50_ms, p99_ms, errors}' /tmp/bench/probe/results.json
+```
+
+**4. Run the phases while recording.** Each `-phase` is `name=duration[=command run when it starts]`:
+
+```bash
+DL="cd ~/src/my-service && DYNLOG_URL=http://127.0.0.1:6070 DYNLOG_MANIFEST=/tmp/bench/dynlog-full.dynlog.json ~/src/dynlog/scripts/dl"
+go run ./bench/loadgen -start-delay 6s -hold 12s -rate 1000 -warmup 15s \
+  -target normal=http://127.0.0.1:8081 -pid normal=$(cat /tmp/bench/normal.pid) \
+  -target dynlog=http://127.0.0.1:8082 -pid dynlog=$(cat /tmp/bench/dynlog.pid) \
+  -path /api/v1/things -header "Authorization: Bearer $TOKEN" \
+  -phase 'probes off=60s' \
+  -phase "1 probe on=60s=$DL on internal/things/list.go:42 out 2000" \
+  -phase "all probes on=45s=cp /tmp/bench/all-probes.json /tmp/bench/probes.json" \
+  -phase "all off again=30s=echo '{\"probes\":[]}' > /tmp/bench/probes.json" \
+  -meta 'service=my-service' -meta 'short_normal=normal' -meta 'short_dynlog=dynlog' \
+  -out bench/results/my-run &
+node bench/record.mjs http://127.0.0.1:9999/ 224 bench/results/my-run/latency-live.mp4
+```
+
+| Flag | Meaning |
+|---|---|
+| `-rate` | requests per second, sent to each target whatever its response times |
+| `-warmup` | run first and left out of the results |
+| `-pid name=pid` | the process to sample for CPU and memory |
+| `-meta key=value` | labels for the dashboard: `label_<target>`, `detail_<target>`, `short_<target>`, and `foot_<name>` for the footer |
+| `-start-delay`, `-hold` | time for the recorder to attach, and to keep the final frame on screen |
+
+Set the recording length to start delay + warm-up + every phase + hold. Give the probe a rate above the request rate (`2000` here) so it captures every request: a conservative test.
+
+**5. Render the report.** Add `sizes.json` (binary sizes, probes and build times for each build; see the published run for the format) and `dynlog-health.json` (the output of `curl 127.0.0.1:6070/health`), then:
+
+```bash
+python3 bench/report.py bench/results/my-run
+```
+
+The output directory then holds `latency-live.mp4`, `metrics.png`, `report.html`, `README.md`, `results.json`, `timeline.json` and `requests.csv.gz` (every request). [bench/README.md](https://github.com/Sar-thak-3/Dynlog/blob/main/bench/README.md) has more detail, and the raw data for the run above is in [bench/results/2026-12-25-collegefest](https://github.com/Sar-thak-3/Dynlog/tree/main/bench/results/2026-12-25-collegefest).
 ''')
 
 page("limitations.html", "Limitations", "Reference", r'''
@@ -1436,7 +1579,7 @@ DynLog is experimental. This page lists what it can't do yet and what can go wro
 
 ## Performance and resources
 
-- **Binary size grows:** about +28% stripped with every function instrumented. Use `-include`.
+- **Binary size grows:** +34.5% stripped with every function of a real service instrumented, +0.6% for one area. Use `-include`.
 - **Compiler optimizations can change.** The gate check and traced copy can affect inlining. Measure under real load.
 - **Rate limits refill on whole-second boundaries,** so a probe can emit its full budget at the end of one second and again at the start of the next.
 - **Queue memory:** up to about 64 MB in the worst case (1,024 events of 64 KB); typical events are a few hundred bytes.

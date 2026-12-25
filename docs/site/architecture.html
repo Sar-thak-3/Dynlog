@@ -31,6 +31,7 @@
 </div>
 <div class="nav-group"><div class="nav-title">Reference</div>
 <a href="reference.html">Reference</a>
+<a href="benchmarks.html">Benchmarks</a>
 <a href="limitations.html">Limitations</a>
 <a href="roadmap.html">Roadmap and comparison</a>
 </div>
@@ -145,8 +146,8 @@ Emit(): queue &lt;- pointer  ─────────────►  take it
 <div class="callout warning"><div class="callout-title">Warning</div><p><strong>Prefer <code>separate</code> where something else reads your service&#x27;s output.</strong> DynLog itself never blocks, but a shared stream has one reader. If it falls behind, the pipe fills, and then your application&#x27;s own log writes block. In testing, with stderr piped to a slow reader, a service fell from about 15,000 to 57 requests/s. In shared mode DynLog backs off (it pauses for a second after a flush slower than 50 ms), but it can&#x27;t fix a reader that is slow for every line. In Kubernetes, the container runtime reads stderr quickly, so stderr is fine there.</p></div>
 <p><code>main.main</code> gets a deferred <code>Flush()</code>, so short-lived programs write their last events before exiting. <code>Flush</code> waits at most 2 seconds; <code>os.Exit</code> and <code>log.Fatal</code> skip deferred calls.</p>
 <h2 id="what-it-costs">What it costs</h2>
-<div class="table"><table><thead><tr><th>Situation</th><th>Cost</th></tr></thead><tbody><tr><td>Function with no active probe</td><td>one atomic load per call (about 0.4 ns)</td></tr><tr><td>Inactive probe inside a function with an active probe</td><td>an inlined slice index and compare, no call</td></tr><tr><td>Active probe over its rate limit, or a full queue</td><td>a few atomic loads; nothing evaluated or encoded</td></tr><tr><td>Active probe within its limit</td><td>the selected variables are encoded once (about 320 ns for a typical struct)</td></tr><tr><td>Binary size</td><td>up to about +28% stripped, with every function instrumented</td></tr></tbody></table></div>
-<p>Measured on a real Gin + GORM + Postgres service with all 9,588 probes switched on: about 15,500 requests/s, the same as a normal build, because rate limits keep the output bounded. These numbers come from one machine and one service, not a guarantee; see <a href="reference.html#benchmarks">Benchmarks</a> to measure your own.</p>
+<div class="table"><table><thead><tr><th>Situation</th><th>Cost</th></tr></thead><tbody><tr><td>Function with no active probe</td><td>one atomic load per call (about 0.4 ns)</td></tr><tr><td>Inactive probe inside a function with an active probe</td><td>an inlined slice index and compare, no call</td></tr><tr><td>Active probe over its rate limit, or a full queue</td><td>a few atomic loads; nothing evaluated or encoded</td></tr><tr><td>Active probe within its limit</td><td>the selected variables are encoded once (about 320 ns for a typical struct)</td></tr><tr><td>Binary size</td><td>+0.6% stripped for one area with <code>-include</code>; +34.5% with every function instrumented</td></tr></tbody></table></div>
+<p>Measured on a real Gin + GORM + Postgres service with all 9,588 probes switched on: about 15,500 requests/s, the same as a normal build, because rate limits keep the output bounded. These numbers come from one machine and one service, not a guarantee. See <a href="benchmarks.html">Benchmarks</a> for a side-by-side latency test with a video, and to measure your own.</p>
 <h2 id="repository-layout">Repository layout</h2>
 <div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>cmd/dynlog/          CLI: dynlog build and dynlog test (package discovery, overlay, manifest, build ID)
 compiler/            the instrumenter: AST rewrite, probe placement, owned-map analysis

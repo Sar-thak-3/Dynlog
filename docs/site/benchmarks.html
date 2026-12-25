@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmarks · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="benchmarks.html" class="active" aria-current="page">Benchmarks</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="benchmarks">Benchmarks</h1>
+<p>A normal build and a DynLog build of the same real service ran <strong>side by side, at the same time</strong>, each receiving the same 1,000 requests per second. The DynLog build had every function instrumented (9,588 probes compiled in), the worst case for the cost when probes are off.</p>
+<div class="table"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>Service</td><td>collegefest-crm-backend: Gin, GORM, PostgreSQL</td></tr><tr><td>Request</td><td><code>GET /api/v1/events</code>: JWT session check, two queries, an 8.2 KB JSON response (20 events)</td></tr><tr><td>Machine</td><td>Apple M4, 10 cores, 16 GB, macOS; Go 1.26.0; local PostgreSQL</td></tr><tr><td>Load</td><td>1,000 requests/s to each build at a fixed rate; latency measured from each request&#x27;s scheduled send time</td></tr><tr><td>Requests</td><td>450,000 in total, 0 errors</td></tr></tbody></table></div>
+<h2 id="the-recording">The recording</h2>
+<p>Real time, 3 minutes 44 seconds. Blue is the normal build, orange the DynLog build. The bar at the top shows the phase; the log on the right shows the command that started it.</p>
+<video controls preload="metadata" poster="benchmarks/poster.jpg" src="benchmarks/latency-live.mp4" style="width:100%;border:1px solid var(--border);border-radius:8px"></video>
+<h2 id="results">Results</h2>
+<div class="table"><table><thead><tr><th>Phase (60 s / 60 s / 45 s)</th><th>p50</th><th>p99</th><th>CPU</th><th>Memory</th></tr></thead><tbody><tr><td><strong>All probes off</strong></td><td>0.473 → 0.473 ms (+0.0%)</td><td>1.367 → 1.373 ms (+0.4%)</td><td>48.7% → 48.7%</td><td>72 → 71 MB</td></tr><tr><td><strong>One probe on, capturing every request</strong> (60,000 events of 8.7 KB)</td><td>0.469 → 0.493 ms (+24 µs)</td><td>1.465 → 1.468 ms (+0.2%)</td><td>49.1% → 52.8%</td><td>74 → 74 MB</td></tr><tr><td><strong>All 9,588 probes on</strong> (stress test)</td><td>0.472 → 0.474 ms (+0.4%)</td><td>2.175 → 6.240 ms (+187%)</td><td>49.1% → 56.4%</td><td>71 → 77 MB</td></tr></tbody></table></div>
+<ul><li><strong>Probes off, the state a service spends almost all its time in, costs nothing measurable.</strong></li><li><strong>One probe capturing every request</strong> adds about 24 µs per request and 37 µs of CPU per captured 8.7 KB event. At the default rate limit (100 events/s), that&#x27;s under 0.4% of one core.</li><li><strong>Every probe on at once</strong> is a stress test, not a way to use DynLog: every function on the request path takes its instrumented copy and the output runs at the global limit of 2,000 events/s. The median stays the same, the tail grows, and nothing fails.</li><li>After the stress phase, both builds return to identical latency. The DynLog process keeps about 10 MB more memory for a while, as Go returns freed memory to the OS slowly.</li></ul>
+<figure><a href="benchmarks/metrics.png"><img src="benchmarks/metrics.png" alt="Every metric per phase for the normal and DynLog builds: requests, errors, mean, p50, p75, p90, p95, p99, p99.9, max, CPU and memory; plus binary size and build time"></a><figcaption>Every metric per phase, plus binary size and build time. Click to enlarge.</figcaption></figure>
+<h2 id="binary-size-and-build-time">Binary size and build time</h2>
+<div class="table"><table><thead><tr><th>Build</th><th>Binary</th><th>Stripped (<code>-s -w</code>)</th><th>Probes</th><th>Manifest</th><th>Build, empty cache</th><th>Rebuild, no change</th></tr></thead><tbody><tr><td>Normal <code>go build</code></td><td>41.4 MB</td><td>28.4 MB</td><td></td><td></td><td>10.1 s</td><td>0.17 s</td></tr><tr><td>DynLog, one area (<code>-include &#x27;ListMyEvents|ListMine&#x27;</code>)</td><td>41.7 MB (+0.6%)</td><td>28.6 MB (+0.6%)</td><td>24</td><td>22 KB</td><td>11.1 s</td><td>1.10 s</td></tr><tr><td>DynLog, every function (1,054 functions)</td><td>55.2 MB (+33.2%)</td><td>38.2 MB (+34.5%)</td><td>9,588</td><td>8.9 MB</td><td>15.2 s</td><td>1.82 s</td></tr></tbody></table></div>
+<p>Rebuilds take longer because DynLog parses and type-checks your code on every build. The compiled packages themselves are cached as usual.</p>
+<h2 id="how-to-read-it">How to read it</h2>
+<ul><li><strong>Both builds shared the machine on purpose.</strong> Database pauses and OS scheduling hit both in the same seconds; in the video they show as spikes on both lines at once. The comparison is between the two lines.</li><li><strong>p99.9 and max</strong> come from those shared pauses, so they vary from run to run. Compare builds on p50 to p99.</li><li><strong>Absolute numbers depend on the machine.</strong> Compare percentages.</li></ul>
+<h2 id="run-it-on-your-service">Run it on your service</h2>
+<p>The tools live in <a href="https://github.com/Sar-thak-3/Dynlog/tree/main/bench">bench/</a> and need Go, Node 22+, Python 3, Chrome and ffmpeg. None of them needs extra packages.</p>
+<div class="table"><table><thead><tr><th>Tool</th><th>Does</th></tr></thead><tbody><tr><td><code>bench/loadgen</code></td><td>sends a fixed rate of requests to each build at once, measures latency from each request&#x27;s scheduled send time, samples CPU and memory, runs a command when each phase starts, and serves the live dashboard on <code>127.0.0.1:9999</code></td></tr><tr><td><code>bench/record.mjs</code></td><td>records that dashboard to MP4 in real time with headless Chrome and ffmpeg</td></tr><tr><td><code>bench/report.py</code></td><td>turns the results into <code>metrics.png</code>, <code>report.html</code> and <code>README.md</code></td></tr></tbody></table></div>
+<p><strong>1. Build both binaries from the same source.</strong> A <code>go.work</code> file that includes your DynLog checkout means the service&#x27;s <code>go.mod</code> isn&#x27;t touched:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>cd ~/src/my-service
+go build -o /tmp/bench/normal ./cmd/server
+printf &#x27;go 1.24\n\nuse (\n\t%s\n\t%s\n)\n&#x27; &quot;$PWD&quot; ~/src/dynlog &gt; /tmp/bench/go.work
+(cd ~/src/dynlog &amp;&amp; go build -o /tmp/bench/dynlog ./cmd/dynlog)
+GOWORK=/tmp/bench/go.work /tmp/bench/dynlog build -o /tmp/bench/dynlog-full -output /tmp/bench/events.jsonl ./cmd/server</code></pre></div>
+<p>Add <code>-ldflags=&#x27;-s -w&#x27;</code> builds for stripped sizes, and an <code>-include</code> build for the one-area case.</p>
+<p><strong>2. Start both side by side</strong> with the same settings. The DynLog build reads a probe list file, so a phase can switch every probe on at once:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>echo &#x27;{&quot;probes&quot;:[]}&#x27; &gt; /tmp/bench/probes.json
+jq &#x27;{probes:[.probes[]|{id}]}&#x27; /tmp/bench/dynlog-full.dynlog.json &gt; /tmp/bench/all-probes.json
+HTTP_ADDR=127.0.0.1:8081 /tmp/bench/normal &gt; /tmp/bench/normal.log 2&gt;&amp;1 &amp; echo $! &gt; /tmp/bench/normal.pid
+HTTP_ADDR=127.0.0.1:8082 DYNLOG_ADDR=127.0.0.1:6070 \
+  DYNLOG_PROBES_SOURCE=/tmp/bench/probes.json DYNLOG_PROBES_POLL=1s \
+  /tmp/bench/dynlog-full &gt; /tmp/bench/dynlog.log 2&gt;&amp;1 &amp; echo $! &gt; /tmp/bench/dynlog.pid</code></pre></div>
+<p><strong>3. Find a sustainable rate.</strong> Run 10-second tests at rising rates and pick about half the rate where the normal build&#x27;s p99 starts to climb:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>go run ./bench/loadgen -target normal=http://127.0.0.1:8081 -target dynlog=http://127.0.0.1:8082 \
+  -path /api/v1/things -header &quot;Authorization: Bearer $TOKEN&quot; -rate 1000 -warmup 3s -phase &#x27;probe=10s&#x27; -out /tmp/bench/probe
+jq &#x27;.summary[] | {target, p50_ms, p99_ms, errors}&#x27; /tmp/bench/probe/results.json</code></pre></div>
+<p><strong>4. Run the phases while recording.</strong> Each <code>-phase</code> is <code>name=duration[=command run when it starts]</code>:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>DL=&quot;cd ~/src/my-service &amp;&amp; DYNLOG_URL=http://127.0.0.1:6070 DYNLOG_MANIFEST=/tmp/bench/dynlog-full.dynlog.json ~/src/dynlog/scripts/dl&quot;
+go run ./bench/loadgen -start-delay 6s -hold 12s -rate 1000 -warmup 15s \
+  -target normal=http://127.0.0.1:8081 -pid normal=$(cat /tmp/bench/normal.pid) \
+  -target dynlog=http://127.0.0.1:8082 -pid dynlog=$(cat /tmp/bench/dynlog.pid) \
+  -path /api/v1/things -header &quot;Authorization: Bearer $TOKEN&quot; \
+  -phase &#x27;probes off=60s&#x27; \
+  -phase &quot;1 probe on=60s=$DL on internal/things/list.go:42 out 2000&quot; \
+  -phase &quot;all probes on=45s=cp /tmp/bench/all-probes.json /tmp/bench/probes.json&quot; \
+  -phase &quot;all off again=30s=echo &#x27;{\&quot;probes\&quot;:[]}&#x27; &gt; /tmp/bench/probes.json&quot; \
+  -meta &#x27;service=my-service&#x27; -meta &#x27;short_normal=normal&#x27; -meta &#x27;short_dynlog=dynlog&#x27; \
+  -out bench/results/my-run &amp;
+node bench/record.mjs http://127.0.0.1:9999/ 224 bench/results/my-run/latency-live.mp4</code></pre></div>
+<div class="table"><table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody><tr><td><code>-rate</code></td><td>requests per second, sent to each target whatever its response times</td></tr><tr><td><code>-warmup</code></td><td>run first and left out of the results</td></tr><tr><td><code>-pid name=pid</code></td><td>the process to sample for CPU and memory</td></tr><tr><td><code>-meta key=value</code></td><td>labels for the dashboard: <code>label_&lt;target&gt;</code>, <code>detail_&lt;target&gt;</code>, <code>short_&lt;target&gt;</code>, and <code>foot_&lt;name&gt;</code> for the footer</td></tr><tr><td><code>-start-delay</code>, <code>-hold</code></td><td>time for the recorder to attach, and to keep the final frame on screen</td></tr></tbody></table></div>
+<p>Set the recording length to start delay + warm-up + every phase + hold. Give the probe a rate above the request rate (<code>2000</code> here) so it captures every request: a conservative test.</p>
+<p><strong>5. Render the report.</strong> Add <code>sizes.json</code> (binary sizes, probes and build times for each build; see the published run for the format) and <code>dynlog-health.json</code> (the output of <code>curl 127.0.0.1:6070/health</code>), then:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>python3 bench/report.py bench/results/my-run</code></pre></div>
+<p>The output directory then holds <code>latency-live.mp4</code>, <code>metrics.png</code>, <code>report.html</code>, <code>README.md</code>, <code>results.json</code>, <code>timeline.json</code> and <code>requests.csv.gz</code> (every request). <a href="https://github.com/Sar-thak-3/Dynlog/blob/main/bench/README.md">bench/README.md</a> has more detail, and the raw data for the run above is in <a href="https://github.com/Sar-thak-3/Dynlog/tree/main/bench/results/2026-12-25-collegefest">bench/results/2026-12-25-collegefest</a>.</p>
+    </article>
+<nav class="pager"><a class="prev" href="reference.html"><span>Previous</span>Reference</a><a class="next" href="limitations.html"><span>Next</span>Limitations</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

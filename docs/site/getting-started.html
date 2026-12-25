@@ -31,6 +31,7 @@
 </div>
 <div class="nav-group"><div class="nav-title">Reference</div>
 <a href="reference.html">Reference</a>
+<a href="benchmarks.html">Benchmarks</a>
 <a href="limitations.html">Limitations</a>
 <a href="roadmap.html">Roadmap and comparison</a>
 </div>
@@ -69,7 +70,7 @@ curl -X POST http://127.0.0.1:6069/v1/probes \
 <p><strong>3. Run it with the control API on.</strong></p>
 <div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>DYNLOG_ADDR=127.0.0.1:6069 ./bin/api</code></pre></div>
 <p><strong>4. Switch on a probe</strong> with <a href="dl.html">the dl helper</a> (next section) or <code>curl</code>.</p>
-<div class="callout tip"><div class="callout-title">Tip</div><p>Start with <code>-include</code> on the packages you&#x27;re investigating. Instrumenting everything works, but it makes the binary larger (about +28% when every function is instrumented).</p></div>
+<div class="callout tip"><div class="callout-title">Tip</div><p>Start with <code>-include</code> on the packages you&#x27;re investigating. Instrumenting everything works, but it makes the binary larger (+34.5% stripped when every function of a real service was instrumented, +0.6% for one area).</p></div>
 <h2 id="install-the-dl-helper">Install the dl helper</h2>
 <p><code>dl</code> is a bash script that turns <code>file:line</code> into probe IDs, calls the control API, and pretty-prints events. It lives in the DynLog repository:</p>
 <div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>git clone https://github.com/Sar-thak-3/Dynlog.git ~/src/dynlog
