@@ -49,6 +49,9 @@ type probeConfig struct {
 	ttl time.Duration
 	// by names who switched the probe on, for the audit log and listings.
 	by string
+	// noDefaultTTL: DYNLOG_DEFAULT_TTL does not apply (probes from the
+	// centralised list stay on while they are listed).
+	noDefaultTTL bool
 }
 
 type probeState struct {
@@ -113,6 +116,7 @@ func init() {
 	configureAudit()
 	configureOutput()
 	loadInitialProbes()
+	configureSource()
 	startControlServer()
 }
 
@@ -241,7 +245,7 @@ func setProbeConfig(id uint64, config *probeConfig) {
 		if config.rate == 0 {
 			config.rate = defaultRate.Load()
 		}
-		if config.ttl == 0 {
+		if config.ttl == 0 && !config.noDefaultTTL {
 			config.ttl = defaultTTL
 		}
 		state := &probeState{id: id, config: *config, since: time.Now()}
@@ -275,9 +279,10 @@ func expireProbe(state *probeState) {
 
 func stats() map[string]any {
 	target := currentOutput.Load()
-	return map[string]any{
+	out := map[string]any{
 		"status":          "ok",
 		"instance":        instanceName,
+		"build_id":        buildID,
 		"build":           buildInfo(),
 		"output":          target.Spec,
 		"output_mode":     target.Mode,
@@ -288,4 +293,8 @@ func stats() map[string]any {
 		"probe_rate":      defaultRate.Load(),
 		"global_rate":     globalRate.Load(),
 	}
+	if source := sourceStats(); source != nil {
+		out["probe_list"] = source
+	}
+	return out
 }

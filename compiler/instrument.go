@@ -40,12 +40,16 @@ type Probe struct {
 }
 
 type Manifest struct {
-	SchemaVersion int      `json:"schema_version"`
-	Generator     string   `json:"generator"`
-	Package       string   `json:"package"`
-	Packages      []string `json:"packages,omitempty"`
-	BuildMode     string   `json:"build_mode"`
-	Probes        []Probe  `json:"probes"`
+	SchemaVersion int    `json:"schema_version"`
+	Generator     string `json:"generator"`
+	// BuildID identifies this instrumented build: a hash of its probes. The
+	// same value is compiled into the binary, so a centralised probe list can
+	// say which build each entry is for.
+	BuildID   string   `json:"build_id,omitempty"`
+	Package   string   `json:"package"`
+	Packages  []string `json:"packages,omitempty"`
+	BuildMode string   `json:"build_mode"`
+	Probes    []Probe  `json:"probes"`
 }
 
 type Options struct {

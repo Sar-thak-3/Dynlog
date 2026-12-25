@@ -25,6 +25,12 @@
 #   dl pretty                                               pretty-print events from stdin with file:line
 #   dl output [stderr|stdout|separate|<file>]               show or switch where events go, while running
 #
+# Every pod, including new ones (the centralised probe list):
+#   dl on <file>:<line> [vars] [rate] --ttl 30m --fleet      add the probe to the shared list in DYNLOG_FLEET;
+#                                                           every copy reading it (DYNLOG_PROBES_SOURCE) switches it on
+#   dl off <file>:<line> --fleet | dl off-all --fleet       remove it / empty the list
+#   dl active --fleet                                       show the shared list
+#
 # Environment:
 #   DYNLOG_MANIFEST  probe manifest (default: newest ./bin/*.dynlog.json)
 #   DYNLOG_URL       control endpoint (default: http://127.0.0.1:6069); several, comma-separated,
@@ -33,6 +39,10 @@
 #   DYNLOG_CACERT    CA certificate to verify an https:// control endpoint
 #   DYNLOG_CERT, DYNLOG_KEY   client certificate and key, for mutual TLS
 #   DYNLOG_EVENTS    event file for 'dl tail' (default: ./bin/dynlog-events.jsonl)
+#   DYNLOG_FLEET     where --fleet keeps the shared probe list:
+#                      configmap:<namespace>/<name>   a Kubernetes ConfigMap, key probes.json (uses kubectl)
+#                      s3://<bucket>/<key>            an S3 object (uses the aws CLI)
+#                      <path>                         a file
 set -euo pipefail
 
 DYNLOG_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -123,6 +133,76 @@ resolve() {
 
 post() { each POST /v1/probes "$1"; }
 
+# ---- the centralised probe list (--fleet) ------------------------------------
+fleet_target() { [[ -n "${DYNLOG_FLEET:-}" ]] || die "--fleet needs DYNLOG_FLEET (configmap:<namespace>/<name>, s3://<bucket>/<key> or a file path)"; echo "$DYNLOG_FLEET"; }
+
+# fleet_read: prints the current list (an empty list if it does not exist yet).
+fleet_read() {
+  local target out ns name
+  target="$(fleet_target)"
+  case "$target" in
+    configmap:*)
+      need kubectl
+      ns="${target#configmap:}"; name="${ns#*/}"; ns="${ns%%/*}"
+      [[ -n "$ns" && -n "$name" && "$name" != "$ns" ]] || die "DYNLOG_FLEET: want configmap:<namespace>/<name>"
+      if ! out="$(kubectl get configmap "$name" -n "$ns" -o jsonpath='{.data.probes\.json}' 2>&1)"; then
+        [[ "$out" == *NotFound* || "$out" == *"not found"* ]] || die "kubectl: $out"
+        out=""
+      fi;;
+    s3://*)
+      need aws
+      if ! out="$(aws s3 cp "$target" - 2>&1)"; then
+        [[ "$out" == *"404"* || "$out" == *NoSuchKey* || "$out" == *"Not Found"* ]] || die "aws: $out"
+        out=""
+      fi;;
+    *)
+      out="$( [[ -f "$target" ]] && cat "$target" || true )";;
+  esac
+  [[ -n "${out//[[:space:]]/}" ]] || out='{"probes":[]}'
+  jq -e '.probes | type == "array"' >/dev/null <<<"$out" || die "the shared list at $target is not a probe list"
+  echo "$out"
+}
+
+# fleet_write <json>: replaces the list, dropping expired entries.
+fleet_write() {
+  local target tmp ns name
+  target="$(fleet_target)"
+  tmp="$(mktemp)"
+  jq '{probes: [.probes[] | select((.expires_at // null) == null or ((.expires_at | fromdate) > now))]}' <<<"$1" > "$tmp"
+  case "$target" in
+    configmap:*)
+      ns="${target#configmap:}"; name="${ns#*/}"; ns="${ns%%/*}"
+      kubectl create configmap "$name" -n "$ns" --from-file=probes.json="$tmp" --dry-run=client -o yaml \
+        | kubectl apply -f - >/dev/null || { rm -f "$tmp"; die "could not update configmap $ns/$name"; }
+      echo "  updated   configmap $ns/$name: pods see it within about a minute, then within their poll interval";;
+    s3://*)
+      aws s3 cp --only-show-errors --content-type application/json "$tmp" "$target" \
+        || { rm -f "$tmp"; die "could not write $target"; }
+      echo "  updated   $target: copies see it within their poll interval";;
+    *)
+      cp "$tmp" "$target.tmp.$$" && mv "$target.tmp.$$" "$target"   # one rename: readers never see half a file
+      echo "  updated   $target";;
+  esac
+  rm -f "$tmp"
+}
+
+# duration_seconds 1h30m → 5400
+duration_seconds() {
+  local d="$1" total=0
+  [[ "$d" =~ ^([0-9]+[hms])+$ ]] || die "durations look like 30s, 15m, 2h or 1h30m (got '$d')"
+  while [[ "$d" =~ ^([0-9]+)([hms])(.*)$ ]]; do
+    case "${BASH_REMATCH[2]}" in
+      h) total=$((total + BASH_REMATCH[1] * 3600));;
+      m) total=$((total + BASH_REMATCH[1] * 60));;
+      s) total=$((total + BASH_REMATCH[1]));;
+    esac
+    d="${BASH_REMATCH[3]}"
+  done
+  echo "$total"
+}
+
+has_flag() { local f="$1"; shift; local a; for a in "$@"; do [[ "$a" == "$f" ]] && return 0; done; return 1; }
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   build)
@@ -207,11 +287,12 @@ case "$cmd" in
 
   on)
     spec="${1:?usage: dl on <file>:<line> [var1,var2,...] [rate] [--ttl 15m]}"; shift
-    ttl=""; positional=()
+    ttl=""; fleet=""; positional=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --ttl) ttl="${2:?--ttl needs a duration such as 30s, 15m or 2h}"; shift 2;;
         --ttl=*) ttl="${1#--ttl=}"; shift;;
+        --fleet) fleet=1; shift;;
         *) positional+=("$1"); shift;;
       esac
     done
@@ -236,18 +317,43 @@ case "$cmd" in
       '{id: $id, enabled: true, rate: $r}
        + (if $f != "" then {fields: ($f | split(","))} else {} end)
        + (if $ttl != "" then {ttl: $ttl} else {} end)')"
-    echo "ON  $file:$line  $fn  capturing: ${fields:-ALL ($vars)}  rate: $([[ $rate == 0 ]] && echo default || echo "$rate/s")${ttl:+  ttl: $ttl}"
-    post "$body"
+    echo "ON  $file:$line  $fn  capturing: ${fields:-ALL ($vars)}  rate: $([[ $rate == 0 ]] && echo default || echo "$rate/s")${ttl:+  ttl: $ttl}${fleet:+  (every copy, via the shared list)}"
+    if [[ -n "$fleet" ]]; then
+      secs=0; [[ -n "$ttl" ]] && secs="$(duration_seconds "$ttl")"
+      [[ -z "$ttl" ]] && echo "warning: no --ttl: the probe stays on in every copy until you run 'dl off $file:$line --fleet'" >&2
+      build="$(jq -r '.build_id // empty' "$(manifest)")"
+      [[ -z "$build" ]] && echo "warning: this manifest has no build_id (built by an older dynlog); every build will apply this entry" >&2
+      entry="$(jq -cn --argjson id "$id" --arg b "$build" --arg f "$fields" --argjson r "$rate" --argjson secs "$secs" \
+        --arg loc "$file:$line" --arg fn "$fn" \
+        '{id: $id, location: $loc, function: $fn}
+         + (if $b != "" then {build: $b} else {} end)
+         + (if $f != "" then {fields: ($f | split(","))} else {} end)
+         + (if $r > 0 then {rate: $r} else {} end)
+         + (if $secs > 0 then {expires_at: ((now + $secs) | floor | todate)} else {} end)')"
+      fleet_write "$(fleet_read | jq --argjson e "$entry" '.probes = ([.probes[] | select(.id != $e.id)] + [$e])')"
+    else
+      post "$body"
+    fi
     ;;
 
   off)
     spec="${1:?usage: dl off <file>:<line>}"
     IFS=$'\t' read -r id file line fn vars <<<"$(resolve "$spec")"
-    echo "OFF $file:$line  $fn"
-    post "{\"id\":$id,\"enabled\":false}"
+    if has_flag --fleet "$@"; then
+      echo "OFF $file:$line  $fn  (every copy, via the shared list)"
+      fleet_write "$(fleet_read | jq --argjson id "$id" '.probes = [.probes[] | select(.id != $id)]')"
+    else
+      echo "OFF $file:$line  $fn"
+      post "{\"id\":$id,\"enabled\":false}"
+    fi
     ;;
 
   off-all)
+    if has_flag --fleet "$@"; then
+      echo "OFF all probes in the shared list"
+      fleet_write '{"probes":[]}'
+      exit 0
+    fi
     failed=0
     for u in "${URLS[@]}"; do
       api "$u" GET /v1/probes
@@ -264,6 +370,15 @@ case "$cmd" in
 
   active)
     m="$(manifest)"
+    if has_flag --fleet "$@"; then
+      fleet_read | jq -r --slurpfile m "$m" '
+        ($m[0].build_id // "") as $build
+        | if (.probes | length) == 0 then "the shared list is empty" else
+            (.probes[]
+              | "\(.location // .id)\t\(.function // "")\t\(if .fields then (.fields | join(",")) else "ALL" end)\t\(if .rate then "\(.rate)/s" else "default rate" end)\t\(if .expires_at then (((.expires_at | fromdate) - now) as $left | if $left > 0 then "expires in \($left / 60 | floor)m\($left % 60 | floor)s" else "expired" end) else "no expiry" end)\t\(if (.build // "") == "" then "all builds" elif .build == $build then "this build" else "build \(.build) (not this manifest)" end)")
+          end'
+      exit 0
+    fi
     for u in "${URLS[@]}"; do
       api "$u" GET /v1/probes
       [[ "$CODE" == 200 ]] || { echo "$u: HTTP $CODE: $BODY"; continue; }

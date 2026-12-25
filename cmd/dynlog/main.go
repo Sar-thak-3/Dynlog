@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -129,6 +131,12 @@ func runBuild(args []string) error {
 	}
 	defer os.RemoveAll(prepared.tmpDir)
 
+	// The build ID ties the binary to its manifest: both carry it, and a
+	// centralised probe list names it so each pod applies only its own build's
+	// probes. It is a hash of the probes, so the same source gives the same ID.
+	prepared.manifest.BuildID = buildID(prepared.manifest)
+	*ldflags = strings.TrimSpace(*ldflags + fmt.Sprintf(" -X '%s.buildID=%s'", *runtimeImport, prepared.manifest.BuildID))
+
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -174,7 +182,7 @@ func runBuild(args []string) error {
 	if outputDefault == "" {
 		outputDefault = "stderr (shared with the application's output)"
 	}
-	fmt.Fprintf(os.Stderr, "DynLog: build complete\n  binary:   %s\n  manifest: %s\n  packages: %d\n  probes:   %d\n  events:   %s\n", absOutput, absManifest, prepared.packageCount, prepared.probeCount, outputDefault)
+	fmt.Fprintf(os.Stderr, "DynLog: build complete\n  binary:   %s\n  manifest: %s\n  build id: %s\n  packages: %d\n  probes:   %d\n  events:   %s\n", absOutput, absManifest, prepared.manifest.BuildID, prepared.packageCount, prepared.probeCount, outputDefault)
 	fmt.Fprintln(os.Stderr, "DynLog: source files were not modified; generated changes were supplied through a Go build overlay.")
 	return nil
 }
@@ -356,4 +364,14 @@ func prepareInstrumentation(target, tags, runtimeImport, includePattern string) 
 		return fail(err)
 	}
 	return &preparedBuild{tmpDir: tmpDir, overlay: overlayPath, manifest: manifest, pkg: root, packageCount: len(packages), probeCount: len(manifest.Probes)}, nil
+}
+
+// buildID hashes the package and its probes (IDs, positions, variables).
+func buildID(manifest compiler.Manifest) string {
+	h := sha256.New()
+	_ = json.NewEncoder(h).Encode(struct {
+		Package string
+		Probes  []compiler.Probe
+	}{manifest.Package, manifest.Probes})
+	return hex.EncodeToString(h.Sum(nil))[:12]
 }

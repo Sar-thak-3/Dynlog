@@ -19,6 +19,7 @@ You build your service once with `dynlog build` in place of `go build`. While it
   - [5. Securing the control API](#5-securing-the-control-api)
 - [Use DynLog in your own service](#use-dynlog-in-your-own-service)
 - [Running on many servers](#running-on-many-servers)
+  - [The centralised probe list](#the-centralised-probe-list-recommended)
 - [Try it in this repository](#try-it-in-this-repository)
 - [The dl helper](#the-dl-helper)
 - [Reference](#reference)
@@ -202,7 +203,7 @@ A background clock ticks once a second, so rate-limit checks need no `time.Now()
 
 | Method and path | Body | Role | Does |
 |---|---|---|---|
-| `GET /health` | | viewer | counters (events written, dropped, rate-limited), output, rates, `instance`, `build` (module, version, VCS revision) |
+| `GET /health` | | viewer | counters (events written, dropped, rate-limited), output, rates, `instance`, `build_id`, `build` (module, version, VCS revision), `probe_list` (source, last read, error) |
 | `GET /v1/probes` | | viewer | the same, plus active probes (fields, rate, who switched them on, when they expire) and pending requests |
 | `POST /v1/probes` | `{"id":N,"enabled":true,"fields":["a","b!"],"rate":50,"ttl":"15m"}` | operator | switch a probe on. Leave out `fields` for every variable, `rate` for the default, and `ttl` for no expiry. A trailing `!` reads that variable's maps in full (see [how maps are read](#2-run-time-the-hot-path)). With approval required, it answers `202` and waits |
 | `POST /v1/probes` | `{"id":N,"enabled":false}` | operator | switch a probe off (never needs approval) |
@@ -305,6 +306,7 @@ compiler/            the instrumenter: AST rewrite, probe placement, manifest ty
 runtime/             imported by instrumented code
   runtime.go         gates, probe registry, TTLs, start-up configuration
   control.go         control API: TLS, users and roles, approvals, audit log, instance name
+  source.go          centralised probe list: read, poll, reconcile
   capture.go         On / Begin / Add / Emit, rate limiters, clock
   encode.go          single-pass JSON encoder and type cache, safe Error() calls
   output.go          output modes, batching writer, backoff, Flush
@@ -354,35 +356,116 @@ go run github.com/Sar-thak-3/Dynlog/cmd/dynlog build -o ./bin/my-service ./cmd/m
 
 ## Running on many servers
 
-A service usually runs as several copies: replicas behind a load balancer, or pods in Kubernetes. Each copy is a separate process with its own probes, so switching a probe on has to reach every copy. Each copy also writes its own events.
+A service usually runs as several copies: pods in Kubernetes, ECS tasks, EC2 instances. The copies share an image and configuration, but each is a separate process with its own probes and its own events. A request reaches only one copy, so a probe has to be on in all of them, including copies started later by autoscaling, restarts or deploys.
 
-**1. Give every copy a name, and let `dl` talk to all of them.** The instance name defaults to the host name, which in Kubernetes is the pod name. `DYNLOG_URL` takes a comma-separated list, and every `dl` command runs on each server, with one result line per server:
+DynLog has two ways to do that.
 
-```bash
-export DYNLOG_URL=https://10.0.1.12:6069,https://10.0.1.13:6069,https://10.0.1.14:6069
-export DYNLOG_CACERT=ca.pem DYNLOG_CERT=me.pem DYNLOG_KEY=me.key
+### The centralised probe list (recommended)
 
-dl on services/auth.go:71 user,email --ttl 15m
-#   ok        https://10.0.1.12:6069
-#   ok        https://10.0.1.13:6069
-#   FAILED    https://10.0.1.14:6069  HTTP 404: probe 1597… is not in this binary (instance api-old-x2k): …
-dl active        # per server: active probes, who switched them on, when they expire
-dl off-all
+Every copy reads one shared list: at start-up, and again every `DYNLOG_PROBES_POLL` (default `10s`). It switches its probes on and off to match. You change the list once, with `dl … --fleet`.
+
+```text
+          you:  dl on services/auth.go:71 user,email --ttl 30m --fleet
+                         │  writes the list ONCE
+                         ▼
+          ┌──────────────────────────────────────┐
+          │  probes.json  (one shared copy)      │
+          │  ConfigMap / AppConfig / S3 / file   │
+          └──────────────────────────────────────┘
+             ▲          ▲          ▲          ▲
+        read at start-up, then every DYNLOG_PROBES_POLL
+             │          │          │          │
+           pod A      pod B      pod C     pod D (new: reads it at start → probe on)
 ```
 
-That 404 is the most common problem with many servers: a copy still running an **older build** whose probe IDs differ. `GET /health` shows each copy's `build` (module, version, VCS revision), so you can check it against the manifest you're using.
+The list:
 
-In Kubernetes, the pod IPs are available from `kubectl get pods -l app=api -o jsonpath='{.items[*].status.podIP}'`. Serve the control API on the pod network with mutual TLS (`DYNLOG_ADDR=0.0.0.0:6069` plus the TLS settings), and don't expose it through a Service or Ingress. Alternatively, keep it on loopback and `kubectl port-forward` to each pod.
+```json
+{"probes": [
+  {"id": 15977944886733033697, "build": "5fc0bd4f6ef1",
+   "fields": ["user", "email"], "rate": 50,
+   "expires_at": "2026-12-25T10:30:00Z",
+   "location": "services/auth.go:71", "function": "SignIn"}
+]}
+```
 
-**2. Collect events like any other log.** Every event carries `instance`.
-- **Shared mode:** events go to stderr, so your existing log pipeline (Fluent Bit, Vector, CloudWatch, Loki, …) already collects them. Filter on `"type":"dynlog_event"`.
-- **Separate mode:** point a log shipper at the event file.
+| Field | Meaning |
+|---|---|
+| `id` | the probe, from the manifest |
+| `build` | optional. Only binaries with this build ID apply the entry. `dynlog build` hashes the probes into a build ID, which it compiles into the binary and writes into the manifest (`build_id`). During a rolling deploy, old and new pods never apply each other's probes |
+| `fields`, `rate` | as in `dl on`. `name!` works too |
+| `expires_at` | optional absolute time. A copy that starts later runs the probe only for the time left. Without it, the probe stays on while it's listed (`DYNLOG_DEFAULT_TTL` doesn't apply to listed probes) |
+| `location`, `function` | for people reading the list; DynLog ignores them |
 
-Either way, you search all copies in one place.
+How the list behaves:
+- **New copies are covered:** a copy reads the list during start-up, before its first request.
+- **The list wins for the probes it lists:** a listed probe that someone switches off through the API comes back on at the next read. Probes switched on through the API that aren't in the list are left alone.
+- **A missing or broken list changes nothing:** the copy keeps its current probes, logs the error once, and shows it in `/health` under `probe_list`.
+- **Every change is audited:** each copy writes `probe_on` and `probe_off` with `"who":"probe list"`.
 
-**3. Use TTLs.** With many copies, a forgotten probe is many forgotten probes. `--ttl`, or `DYNLOG_DEFAULT_TTL=30m` on every copy, makes sure they all switch off.
+**On AWS EKS (Kubernetes): a ConfigMap.** Mount it as a volume, so the kubelet keeps the file up to date in every pod:
 
-**What this doesn't cover yet:** copies started *after* you switched a probe on (autoscaling, restarts) start with no probes. Approvals happen per copy, so one approval request reaches each of them. A centralised probe list that every copy reads, at startup and every few seconds, fixes this; it's planned for [v2](#4-centralised-probe-list-every-pod-including-new-ones).
+```yaml
+spec:
+  containers:
+    - name: api
+      env:
+        - { name: DYNLOG_PROBES_SOURCE, value: /etc/dynlog/probes.json }
+        - { name: DYNLOG_INSTANCE, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+      volumeMounts:
+        - { name: dynlog, mountPath: /etc/dynlog }      # a directory: NOT subPath
+  volumes:
+    - name: dynlog
+      configMap: { name: dynlog-probes, optional: true } # pods start even before the first `dl --fleet`
+```
+
+```bash
+export DYNLOG_FLEET=configmap:prod/dynlog-probes DYNLOG_MANIFEST=./api.dynlog.json
+dl on services/auth.go:71 user,email --ttl 30m --fleet    # every pod, now and new
+dl active --fleet                                          # what the list says
+dl off services/auth.go:71 --fleet
+dl off-all --fleet
+```
+
+How the change travels:
+1. **Storage:** the ConfigMap lives in the cluster's own database (etcd), which AWS runs for EKS.
+2. **Into each pod:** the kubelet on each node writes the new content into every pod's file, all at once, usually within a minute.
+3. **Into DynLog:** each pod notices within its poll interval.
+
+Who may change the list is decided by Kubernetes permissions (`update` on `configmaps`), mapped from your IAM role. Don't use `subPath` mounts or ConfigMap environment variables: Kubernetes never updates those.
+
+**On ECS or EC2: AWS AppConfig or S3.**
+- **AppConfig:** run the AppConfig Agent as a sidecar and point DynLog at it: `DYNLOG_PROBES_SOURCE=http://localhost:2772/applications/<app>/environments/<env>/configurations/<profile>`. Publish the list as a new AppConfig version.
+- **S3:** use `DYNLOG_FLEET=s3://bucket/dynlog/probes.json` for `dl` (it uses the `aws` CLI), and give each copy a URL it can read.
+- **Your own HTTPS endpoint:** set `DYNLOG_PROBES_SOURCE_TOKEN` to send `Authorization: Bearer <token>`.
+
+DynLog reads files and plain HTTP itself, so it needs no AWS SDK.
+
+### Fan-out to the copies running now
+
+For a quick one-off, `dl` can also send each command straight to every copy's control API. `DYNLOG_URL` takes a comma-separated list:
+
+```bash
+export DYNLOG_URL=https://10.0.1.12:6069,https://10.0.1.13:6069
+export DYNLOG_CACERT=ca.pem DYNLOG_CERT=me.pem DYNLOG_KEY=me.key
+dl on services/auth.go:71 user,email --ttl 15m
+#   ok        https://10.0.1.12:6069
+#   FAILED    https://10.0.1.13:6069  HTTP 404: probe 1597… is not in this binary (instance api-old-x2k): …
+```
+
+This reaches only the copies that exist when you run it. A 404 usually means that copy runs an older build: `GET /health` shows each copy's `build_id`. In Kubernetes you can also keep the control API on loopback and use `kubectl port-forward` to each pod.
+
+### Collecting events
+
+Every event carries `instance` (the pod name), so all copies can be searched together.
+- **Shared mode:** events go to stderr, which your log pipeline already ships (Fluent Bit or Container Insights → CloudWatch Logs).
+- **Separate mode:** point the shipper at the event file.
+
+```text
+fields @timestamp, instance, fields.user.ID
+| filter type = "dynlog_event" and probe_id = 15977944886733033697
+| sort @timestamp desc
+```
 
 ## Try it in this repository
 
@@ -435,6 +518,8 @@ Terminal A prints an event like this. Neither `req` nor `user` was evaluated:
 | `dl tail [file]` | follows the event file, pretty-printed (asks the service which file it writes) |
 | `dl pretty` | pretty-prints events from stdin, with `file:line` |
 | `dl output [mode]` | shows or switches where events go |
+| `dl on … --fleet`, `dl off … --fleet`, `dl off-all --fleet` | change the [centralised probe list](#the-centralised-probe-list-recommended) in `DYNLOG_FLEET` instead of calling copies, which reaches every copy, including new ones |
+| `dl active --fleet` | shows the list: location, fields, time left, and whether each entry is for this manifest's build |
 | `dl pending` | lists probe requests waiting for approval |
 | `dl approve <file>:<line>` / `dl reject <file>:<line>` | decides a pending request (an admin other than the requester) |
 
@@ -443,7 +528,8 @@ Terminal A prints an event like this. Neither `req` nor `user` was evaluated:
 - `DYNLOG_URL` (default `http://127.0.0.1:6069`; comma-separated for [many servers](#running-on-many-servers));
 - `DYNLOG_TOKEN`;
 - `DYNLOG_CACERT`, and `DYNLOG_CERT` with `DYNLOG_KEY`, for TLS and mutual TLS;
-- `DYNLOG_EVENTS`.
+- `DYNLOG_EVENTS`;
+- `DYNLOG_FLEET`, the shared list for `--fleet`: `configmap:<namespace>/<name>` (uses `kubectl`), `s3://<bucket>/<key>` (uses the `aws` CLI), or a file path.
 
 ## Reference
 
@@ -473,6 +559,9 @@ Terminal A prints an event like this. Neither `req` nor `user` was evaluated:
 | `DYNLOG_OUTPUT_DIR` | unset | the only directory the API may send event files to |
 | `DYNLOG_DEFAULT_TTL` | unset: no expiry | TTL for probes switched on without one, e.g. `30m` |
 | `DYNLOG_INSTANCE` | host name | this copy's name, in every event and audit record |
+| `DYNLOG_PROBES_SOURCE` | unset | the [centralised probe list](#the-centralised-probe-list-recommended): a file path or an `http(s)://` URL |
+| `DYNLOG_PROBES_POLL` | `10s` | how often to re-read the probe list (at least `1s`) |
+| `DYNLOG_PROBES_SOURCE_TOKEN` | unset | sent as `Authorization: Bearer <token>` when the list is a URL |
 | `DYNLOG_OUTPUT` | build default, else `stderr` | event destination |
 | `DYNLOG_RATE` | `100` | default events per second for each probe |
 | `DYNLOG_GLOBAL_RATE` | `2000` | events per second across all probes |
@@ -514,7 +603,7 @@ Known limitations, safety warnings and open issues are in **[LIMITATIONS.md](LIM
 
 ### v2
 
-v2 covers four things that v1 cannot do.
+v2 covers three things that v1 cannot do. (The centralised probe list, once planned for v2, is available now: see [Running on many servers](#running-on-many-servers).)
 
 #### 1. Dynamic conditional probing
 
@@ -551,50 +640,3 @@ dynlog build -include-module github.com/gin-gonic/gin \
 ```
 
 The standard library will be opt-in per package (for example `net/http`). Packages the DynLog runtime itself depends on (`sync`, `time`, `runtime` and others) can never be instrumented, because DynLog would then be probing its own code. Every extra module makes the binary larger, so this stays opt-in.
-
-#### 4. Centralised probe list: every pod, including new ones
-
-**The problem.** A service runs as many copies (pods, ECS tasks, EC2 instances). Today `dl` sends each command to every copy listed in `DYNLOG_URL`. That reaches the copies running *now*. A copy started later, by autoscaling, a restart or a deploy, starts with no probes. Setting `DYNLOG_PROBES` in the deployment would cover new copies, but changing it restarts every pod, which is the redeploy DynLog exists to avoid.
-
-**The v2 design.** The direction is reversed: instead of you pushing to each copy, every copy **pulls** one shared probe list.
-
-```text
-          you:  dl on services/auth.go:71 user,email --ttl 30m --fleet
-                         │  writes the list ONCE
-                         ▼
-          ┌──────────────────────────────────────┐
-          │  probes.json  (one shared copy)      │
-          │  {"probes":[{"id":1597…,             │
-          │    "build":"a1b2c3d",                │
-          │    "fields":["user","email"],        │
-          │    "expires_at":"2026-12-24T10:30Z"}]}│
-          └──────────────────────────────────────┘
-             ▲          ▲          ▲          ▲
-        read at startup, then every few seconds
-             │          │          │          │
-           pod A      pod B      pod C     pod D (new: reads it at start → probe on)
-```
-
-- **New copies are covered:** reading the list is the first thing a copy does at startup.
-- **Every copy matches the list:** probes in the list are switched on, and probes removed from it are switched off.
-- **TTL works across copies:** the list stores an absolute `expires_at`. A copy that starts at 10:20 runs a probe that expires at 10:30 for its remaining 10 minutes.
-- **Builds can't be mixed up:** each entry names the build it belongs to. During a rolling deploy, old and new pods apply only their own entries, so a probe ID from one build never reaches another.
-- **No inbound port:** copies only read, so the control API doesn't need to be reachable over the network.
-- **No AWS SDK:** DynLog reads a file or plain HTTP, so it stays dependency-free.
-
-**Planned settings:**
-
-| Piece | Planned |
-|---|---|
-| runtime | `DYNLOG_PROBES_SOURCE`: a file path or an `http(s)://` URL to read the list from. `DYNLOG_PROBES_POLL`: how often to re-read it (default `10s`) |
-| `dl` | `--fleet` on `dl on` / `dl off` / `dl off-all` edits the shared list instead of calling each copy |
-
-**Where the list lives:**
-
-| Platform | Shared list | How a change reaches the copies |
-|---|---|---|
-| **AWS EKS / Kubernetes** | a ConfigMap mounted as a volume at `/etc/dynlog/probes.json` | `kubectl apply` updates the file in every running pod, usually within a minute, and new pods mount the current version. Mount it as a volume: `subPath` mounts and environment variables are never updated |
-| **AWS ECS, EC2** (or EKS) | AWS AppConfig, read through the AppConfig Agent on `localhost:2772` | the agent polls AppConfig, and DynLog reads it over plain HTTP from localhost |
-| **Anywhere** | an S3 object or a small HTTP endpoint of your own | DynLog polls the URL |
-
-Fan-out with `DYNLOG_URL` stays available for one-off changes. Events are collected as they are today: every event carries `instance`, so all copies can be searched together in your log system (for example, CloudWatch Logs Insights: `filter type = "dynlog_event"`).
