@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DynLog latency benchmark: live</title>
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --border:#2a313c; --text:#e6edf3; --muted:#8b949e;
+          --normal:#58a6ff; --dynlog:#f0883e; --good:#3fb950; --bad:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+         width:1600px; height:900px; overflow:hidden; padding:18px 24px; display:flex; flex-direction:column; gap:12px; }
+  header { display:flex; align-items:flex-start; justify-content:space-between; }
+  h1 { margin:0; font-size:22px; }
+  .sub { color:var(--muted); margin-top:3px; font-size:13.5px; }
+  .clock { text-align:right; font-variant-numeric:tabular-nums; }
+  .clock .now { font-size:22px; font-weight:600; }
+  .clock .el { color:var(--muted); font-size:13px; }
+  .live { display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--bad); margin-right:6px; animation:blink 1s infinite; }
+  .done .live { background:var(--good); animation:none; }
+  @keyframes blink { 50% { opacity:.25 } }
+  .phases { display:flex; gap:4px; height:30px; }
+  .ph { position:relative; flex:1; background:var(--panel); border:1px solid var(--border); border-radius:6px; overflow:hidden;
+        font-size:12.5px; display:flex; align-items:center; justify-content:center; color:var(--muted); }
+  .ph .fill { position:absolute; inset:0 auto 0 0; width:0; background:#1f6feb33; }
+  .ph.cur { border-color:#1f6feb; color:var(--text); font-weight:600; }
+  .ph span { position:relative; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px 16px; }
+  .card h2 { margin:0 0 8px; font-size:15px; display:flex; align-items:center; gap:8px; }
+  .dot { width:11px; height:11px; border-radius:3px; }
+  .tag { font-weight:400; color:var(--muted); font-size:12.5px; }
+  .metrics { display:grid; grid-template-columns:repeat(7,1fr); gap:6px; }
+  .m .v { font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .m .v small { font-size:12px; font-weight:400; color:var(--muted); margin-left:2px; }
+  .m .k { font-size:11.5px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .m.big .v { font-size:28px; }
+  .charts { display:grid; grid-template-columns:2fr 1fr; gap:12px; flex:1; min-height:0; }
+  .chart { position:relative; }
+  .chart h3 { margin:0 0 4px; font-size:13px; color:var(--muted); font-weight:500; }
+  canvas { width:100%; display:block; }
+  .side { display:flex; flex-direction:column; gap:12px; min-height:0; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:13px; }
+  th, td { padding:4px 6px; text-align:right; border-bottom:1px solid var(--border); }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--muted); font-weight:500; }
+  .delta.good { color:var(--good); } .delta.bad { color:var(--bad); }
+  .log { font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; color:var(--muted); overflow:hidden; flex:1; white-space:pre-wrap; }
+  .log b { color:var(--text); font-weight:500; }
+  footer { color:var(--muted); font-size:12px; display:flex; gap:18px; flex-wrap:wrap; }
+  footer b { color:var(--text); font-weight:500; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1 id="title"></h1><div class="sub" id="sub"></div></div>
+  <div class="clock" id="clockbox"><div class="now"><span class="live"></span><span id="now"></span></div><div class="el" id="el"></div></div>
+</header>
+<div class="phases" id="phases"></div>
+<div class="row" id="cards"></div>
+<div class="charts">
+  <div class="card chart"><h3>p99 latency per second (ms, log scale): both builds, same moment</h3><canvas id="p99" data-h="330"></canvas>
+    <h3 style="margin-top:6px">p50 latency per second (ms, log scale)</h3><canvas id="p50" data-h="150"></canvas></div>
+  <div class="side">
+    <div class="card"><h3 style="margin:0 0 6px;font-size:13px;color:var(--muted);font-weight:500">Per phase, all requests so far</h3><table id="phase-table"></table></div>
+    <div class="card log" id="log"></div>
+  </div>
+</div>
+<footer id="footer"></footer>
+<script>
+const C = { normal: getComputedStyle(document.documentElement).getPropertyValue('--normal').trim(),
+            dynlog: getComputedStyle(document.documentElement).getPropertyValue('--dynlog').trim() };
+let cfg, timeline = [], phaseIndex = 0, phaseStartT = {0: 0}, done = false;
+const colorOf = n => C[n] || (n.includes('dyn') ? C.dynlog : C.normal);
+const fmt = (v, d = 2) => (v == null || isNaN(v)) ? '–' : v.toFixed(d);
+
+function logLine(html) { const el = document.getElementById('log'); el.innerHTML = html + '\n' + el.innerHTML; }
+
+async function init() {
+  cfg = await (await fetch('config')).json();
+  const m = cfg.meta;
+  document.getElementById('title').textContent = cfg.title;
+  document.getElementById('sub').textContent =
+    `${m.service || ''}  ·  GET ${m.path}  ·  ${m.rate_per_target} req/s to each build at the same time  ·  latency measured from each request's scheduled send time`;
+  const ph = document.getElementById('phases');
+  cfg.phases.forEach((p, i) => ph.insertAdjacentHTML('beforeend',
+    `<div class="ph" id="ph${i}" style="flex:${p.seconds}"><div class="fill"></div><span>${p.name} · ${p.seconds}s</span></div>`));
+  const cards = document.getElementById('cards');
+  cfg.targets.forEach(t => cards.insertAdjacentHTML('beforeend', `
+    <div class="card"><h2><span class="dot" style="background:${colorOf(t.name)}"></span>${m['label_' + t.name] || t.name}
+      <span class="tag">${m['detail_' + t.name] || ''}${t.pid ? ' · pid ' + t.pid : ''}</span></h2>
+      <div class="metrics">
+        ${['p99 now|p99|ms|big', 'p50 now|p50|ms|', 'p99 phase|phase_p99|ms|', 'req/s|requests||', 'errors|errors||', 'CPU|cpu|%|', 'memory|rss|MB|']
+          .map(s => { const [k, id, u, c] = s.split('|'); return `<div class="m ${c}"><div class="v" id="${t.name}-${id}">–<small>${u}</small></div><div class="k">${k}</div></div>`; }).join('')}
+      </div></div>`));
+  const f = document.getElementById('footer');
+  Object.entries(m).filter(([k]) => k.startsWith('foot_')).forEach(([k, v]) =>
+    f.insertAdjacentHTML('beforeend', `<span>${k.slice(5).replace(/_/g, ' ')}: <b>${v}</b></span>`));
+  sizeCanvases();
+  const es = new EventSource('events');
+  es.onmessage = e => handle(JSON.parse(e.data));
+  setInterval(tick, 200);
+}
+
+function sizeCanvases() {
+  for (const id of ['p99', 'p50']) {
+    const c = document.getElementById(id), r = c.getBoundingClientRect();
+    const h = +c.dataset.h;
+    c.width = r.width * 2; c.height = h * 2; c.style.height = h + 'px';
+  }
+}
+
+function handle(msg) {
+  if (msg.done) { done = true; document.getElementById('clockbox').classList.add('done'); logLine('<b>run finished</b>: results.json, timeline.json, requests.csv.gz written'); return; }
+  if (msg.phase_start !== undefined) {
+    phaseIndex = msg.index; phaseStartT[msg.index] = msg.t;
+    cfg.phases.forEach((p, i) => document.getElementById('ph' + i).classList.toggle('cur', i === msg.index));
+    logLine(`<b>${new Date().toLocaleTimeString()}  phase: ${msg.phase_start}</b>`);
+    return;
+  }
+  if (msg.command_output !== undefined) { if (msg.command_output) logLine('$ ' + escapeHTML(msg.command_output)); return; }
+  timeline.push(msg);
+  for (const t of cfg.targets) {
+    const s = msg.targets[t.name]; if (!s) continue;
+    set(t.name + '-p99', fmt(s.p99_ms), 'ms'); set(t.name + '-p50', fmt(s.p50_ms), 'ms');
+    set(t.name + '-phase_p99', fmt(s.phase_p99_ms), 'ms'); set(t.name + '-requests', s.requests, '');
+    set(t.name + '-errors', s.errors, ''); set(t.name + '-cpu', fmt(s.cpu_pct, 0), '%'); set(t.name + '-rss', fmt(s.rss_mb, 0), 'MB');
+  }
+  for (let i = 0; i < cfg.phases.length; i++) {
+    const p = cfg.phases[i], start = cfg.phases.slice(0, i).reduce((a, q) => a + q.seconds, 0);
+    const frac = Math.max(0, Math.min(1, (msg.t - start) / p.seconds));
+    document.querySelector(`#ph${i} .fill`).style.width = (frac * 100) + '%';
+  }
+  phaseTable(); draw('p99', 'p99_ms'); draw('p50', 'p50_ms');
+}
+
+const escapeHTML = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+function set(id, v, unit) { const el = document.getElementById(id); if (el) el.innerHTML = `${v}<small>${unit}</small>`; }
+
+function tick() {
+  const now = new Date();
+  document.getElementById('now').textContent = now.toLocaleTimeString([], { hour12: false }) + '.' + String(now.getMilliseconds()).padStart(3, '0').slice(0, 1);
+  const t = timeline.length ? timeline[timeline.length - 1].t : 0;
+  const total = cfg ? cfg.phases.reduce((a, p) => a + p.seconds, 0) : 0;
+  document.getElementById('el').textContent = `${done ? 'finished' : 'running'} · ${t}s of ${total}s · ${now.toLocaleDateString()}`;
+}
+
+function phaseTable() {
+  const names = cfg.targets.map(t => t.name), rows = [];
+  cfg.phases.forEach((p, i) => {
+    const pts = timeline.filter(x => x.phase === p.name);
+    if (!pts.length || p.warmup) return;
+    const last = pts[pts.length - 1].targets;
+    const a = last[names[0]], b = last[names[1]];
+    const d = b && a && a.phase_p99_ms ? (b.phase_p99_ms - a.phase_p99_ms) / a.phase_p99_ms * 100 : null;
+    rows.push(`<tr><td>${p.name}</td><td>${fmt(a?.phase_p50_ms)}</td><td>${fmt(b?.phase_p50_ms)}</td><td>${fmt(a?.phase_p99_ms)}</td><td>${fmt(b?.phase_p99_ms)}</td>
+      <td class="delta ${d != null && d <= 5 ? 'good' : 'bad'}">${d == null ? '–' : (d >= 0 ? '+' : '') + d.toFixed(1) + '%'}</td></tr>`);
+  });
+  const l = n => cfg.meta['short_' + n] || n;
+  document.getElementById('phase-table').innerHTML =
+    `<tr><th>phase</th><th>p50 ${l(names[0])}</th><th>p50 ${l(names[1])}</th><th>p99 ${l(names[0])}</th><th>p99 ${l(names[1])}</th><th>p99 Δ</th></tr>` + rows.join('');
+}
+
+function draw(id, key) {
+  const c = document.getElementById(id), g = c.getContext('2d'), W = c.width, H = c.height;
+  const pad = { l: 70, r: 16, t: 12, b: 34 };
+  g.clearRect(0, 0, W, H);
+  const total = cfg.phases.reduce((a, p) => a + p.seconds, 0);
+  let max = 0, min = Infinity;
+  for (const x of timeline) for (const t of cfg.targets) { const v = x.targets[t.name]?.[key]; if (v > 0) { max = Math.max(max, v); min = Math.min(min, v); } }
+  const ticks = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
+  const lo = ticks.filter(v => v <= (isFinite(min) ? min : 0.2) * 0.9).pop() || 0.1;
+  const hi = ticks.find(v => v >= (max || 1) * 1.1) || 1000;
+  const L = Math.log10;
+  const X = t => pad.l + (W - pad.l - pad.r) * t / total, Y = v => H - pad.b - (H - pad.t - pad.b) * (L(Math.max(v, lo)) - L(lo)) / (L(hi) - L(lo));
+  // phase bands
+  let s = 0;
+  cfg.phases.forEach((p, i) => {
+    g.fillStyle = i % 2 ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.0)';
+    g.fillRect(X(s), pad.t, X(s + p.seconds) - X(s), H - pad.t - pad.b);
+    g.strokeStyle = '#2a313c'; g.lineWidth = 2; g.beginPath(); g.moveTo(X(s), pad.t); g.lineTo(X(s), H - pad.b); g.stroke();
+    g.fillStyle = '#8b949e'; g.font = '22px -apple-system,sans-serif'; g.fillText(p.name, X(s) + 8, H - 8);
+    s += p.seconds;
+  });
+  // grid
+  g.font = '20px -apple-system,sans-serif'; g.textAlign = 'right';
+  for (const v of ticks.filter(v => v >= lo && v <= hi)) {
+    const y = Y(v);
+    g.strokeStyle = '#21262d'; g.lineWidth = 1; g.beginPath(); g.moveTo(pad.l, y); g.lineTo(W - pad.r, y); g.stroke();
+    g.fillStyle = '#8b949e'; g.fillText(String(v), pad.l - 10, y + 7);
+  }
+  g.textAlign = 'left';
+  for (const t of cfg.targets) {
+    g.strokeStyle = colorOf(t.name); g.lineWidth = 3; g.beginPath();
+    timeline.forEach((x, i) => { const v = x.targets[t.name]?.[key]; if (v == null) return; const px = X(x.t - 0.5), py = Y(v); i ? g.lineTo(px, py) : g.moveTo(px, py); });
+    g.stroke();
+  }
+}
+
+init();
+</script>
+</body>
+</html>

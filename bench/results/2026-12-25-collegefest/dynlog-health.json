@@ -1,0 +1,7 @@
+{
+  "events_written": 151995,
+  "dropped_events": 0,
+  "rate_limited": 4383,
+  "one_probe_event_avg_bytes": 8746,
+  "events_file_bytes": 1153045500
+}

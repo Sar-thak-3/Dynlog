@@ -294,7 +294,18 @@ Measured on a real Gin + GORM + Postgres service (macOS developer laptop) with *
 | Encoding one event | 2,943 ns · 9,189 B · 74 allocs | 438 ns · 72 B · 5 allocs |
 | Inactive probe in a loop | | ~0.4 ns per iteration |
 | Rate-limited probe in a loop | | ~0.45 ns per iteration |
-| Binary size (stripped, every function instrumented) | +52% | +28% (27.4 → 35.0 MB) |
+| Binary size (stripped, every function instrumented) | +52% | +34.5% (28.4 → 38.2 MB) |
+
+**Latency side by side, on the same service** ([full results, video and raw data](bench/results/2026-12-25-collegefest/)): a normal build and a DynLog build ran at the same time, each receiving 1,000 requests/s:
+
+| State of the DynLog build | p50 | p99 | CPU |
+|---|---|---|---|
+| all probes off | +0.0% | +0.4% | +0.0% |
+| one probe on, capturing every request (8.7 KB events) | +24 µs (+5.1%) | +0.2% | +7.5% |
+| all 9,588 probes on (stress test) | +0.4% | +187% (2.2 → 6.2 ms) | +15% |
+| binary size, stripped | | | +0.6% with `-include` on one area, +34.5% with every function |
+
+![DynLog benchmark on a real service](bench/results/2026-12-25-collegefest/metrics.png)
 
 These are measurements from one machine and one service, not guarantees. Use `-include` to instrument only the code you expect to look at. That shrinks both the binary and the per-call cost. To measure your own service, see [Benchmarks](#benchmarks).
 
@@ -580,7 +591,9 @@ DynLog has no third-party dependencies: the compiler uses the standard `go/*` pa
 
 ### Benchmarks
 
-`scripts/benchmark.sh` compares three builds of `examples/payment`: plain, with only `ProcessPayment` instrumented, and with every function instrumented (all probes off). You can also run them by hand:
+**On a real service, side by side:** [bench/](bench/README.md) runs a normal build and a DynLog build of your service at the same time under the same fixed-rate load, records the live latency dashboard to MP4, and produces an image of every metric (p50 to p99.9, CPU, memory, binary size, build time). The [published run](bench/results/2026-12-25-collegefest/) has the video, image and raw data.
+
+**Microbenchmarks:** `scripts/benchmark.sh` compares three builds of `examples/payment`: plain, with only `ProcessPayment` instrumented, and with every function instrumented (all probes off). You can also run them by hand:
 
 ```bash
 go test -run '^$' -bench '^BenchmarkProcessPayment$' -benchmem -count=10 ./examples/payment > baseline.txt

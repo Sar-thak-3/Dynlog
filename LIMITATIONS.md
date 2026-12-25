@@ -145,7 +145,7 @@ The control API now has TLS and mutual TLS, named users with roles, an approval 
 
 ## Performance and resources
 
-- **Binary size grows.** With every function instrumented, a stripped binary was 28% larger in testing (27.4 → 35.0 MB). Use `-include` to instrument only what you need.
+- **Binary size grows.** With every function instrumented, a stripped binary was 34.5% larger in testing (28.4 → 38.2 MB); instrumenting one area with `-include` added 0.6%. Use `-include` to instrument only what you need.
 - **Instrumentation can change compiler optimizations.** The original body runs when probes are off, but the added gate check and the generated traced copy can change inlining decisions. In a microbenchmark with every function instrumented, an operation went from ~75 to ~101 ns. With only the function under test instrumented, it was within noise. Measure your own service under load.
 - **Rate limits refill on whole-second boundaries** (open). A probe allowed 100 events/s can emit up to 100 at the end of one second and 100 more at the start of the next.
 - **Queue memory.** The event queue holds up to 1,024 events of up to 64 KB each, so in the worst case about 64 MB is buffered. Typical events are a few hundred bytes.

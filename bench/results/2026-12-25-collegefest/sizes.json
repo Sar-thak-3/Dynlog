@@ -1,0 +1,41 @@
+{
+  "service": "collegefest-crm-backend",
+  "go": "go1.26.0",
+  "builds": [
+    {
+      "name": "normal",
+      "label": "Normal go build",
+      "binary_bytes": 41434274,
+      "stripped_bytes": 28401442,
+      "probes": 0,
+      "functions": 0,
+      "manifest_bytes": 0,
+      "cold_s": 10.11,
+      "warm_s": 0.17
+    },
+    {
+      "name": "selective",
+      "label": "DynLog, one area (-include 'ListMyEvents|ListMine')",
+      "binary_bytes": 41684482,
+      "stripped_bytes": 28571554,
+      "probes": 24,
+      "functions": 2,
+      "manifest_bytes": 21537,
+      "build_id": "9d4d4c636fa3",
+      "cold_s": 11.09,
+      "warm_s": 1.1
+    },
+    {
+      "name": "full",
+      "label": "DynLog, every function in the module",
+      "binary_bytes": 55193922,
+      "stripped_bytes": 38194786,
+      "probes": 9588,
+      "functions": 1054,
+      "manifest_bytes": 8917051,
+      "build_id": "bba069eb10f1",
+      "cold_s": 15.2,
+      "warm_s": 1.82
+    }
+  ]
+}
