@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Control API · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html" class="active" aria-current="page">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="control-api">Control API</h1>
+<p>Each instrumented process can serve a small HTTP API to switch probes on and off. It starts only when <code>DYNLOG_ADDR</code> is set, for example <code>DYNLOG_ADDR=127.0.0.1:6069</code>. Who may call it is covered in <a href="security.html">Security</a>.</p>
+<h2 id="endpoints">Endpoints</h2>
+<div class="table"><table><thead><tr><th>Method and path</th><th>Role</th><th>Does</th></tr></thead><tbody><tr><td><code>GET /health</code></td><td>viewer</td><td>counters, output, instance, build and probe-list status</td></tr><tr><td><code>GET /v1/probes</code></td><td>viewer</td><td>the same, plus active probes and pending requests</td></tr><tr><td><code>POST /v1/probes</code></td><td>operator</td><td>switch a probe on or off</td></tr><tr><td><code>GET /v1/approvals</code></td><td>viewer</td><td>requests waiting for approval</td></tr><tr><td><code>POST /v1/approvals</code></td><td>admin</td><td>approve or reject a request</td></tr><tr><td><code>GET /v1/output</code></td><td>viewer</td><td>current event destination</td></tr><tr><td><code>POST /v1/output</code></td><td>admin</td><td>switch the event destination</td></tr></tbody></table></div>
+<p>Requests and responses are JSON. Request bodies are limited to 4 KB, unknown fields are rejected, and each request times out after 5 seconds.</p>
+<h2 id="switching-a-probe-on">Switching a probe on</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>curl -X POST http://127.0.0.1:6069/v1/probes -H &#x27;Content-Type: application/json&#x27; \
+  -d &#x27;{&quot;id&quot;:15977944886733033697,&quot;enabled&quot;:true,&quot;fields&quot;:[&quot;user&quot;,&quot;err&quot;],&quot;rate&quot;:50,&quot;ttl&quot;:&quot;15m&quot;}&#x27;</code></pre></div>
+<div class="table"><table><thead><tr><th>Field</th><th>Required</th><th>Meaning</th></tr></thead><tbody><tr><td><code>id</code></td><td>yes</td><td>probe ID from the manifest</td></tr><tr><td><code>enabled</code></td><td>yes</td><td><code>true</code> to switch on</td></tr><tr><td><code>fields</code></td><td>no</td><td>variables to capture. Leave it out for every variable. A trailing <code>!</code> reads that variable&#x27;s maps in full</td></tr><tr><td><code>rate</code></td><td>no</td><td>events per second (default <code>DYNLOG_RATE</code>, 100)</td></tr><tr><td><code>ttl</code></td><td>no</td><td>Go duration (<code>30s</code>, <code>15m</code>, <code>2h</code>). Without it, <code>DYNLOG_DEFAULT_TTL</code> applies, or no expiry</td></tr></tbody></table></div>
+<div class="table"><table><thead><tr><th>Response</th><th>Meaning</th></tr></thead><tbody><tr><td><code>204 No Content</code></td><td>switched on</td></tr><tr><td><code>202 Accepted</code></td><td>waiting for approval (with <code>DYNLOG_REQUIRE_APPROVAL</code>)</td></tr><tr><td><code>400</code></td><td>invalid request (the body explains)</td></tr><tr><td><code>401</code>, <code>403</code></td><td>not authenticated, or the role isn&#x27;t enough</td></tr><tr><td><code>404</code></td><td>the probe isn&#x27;t in this binary, usually a manifest from another build</td></tr></tbody></table></div>
+<h2 id="switching-a-probe-off">Switching a probe off</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>curl -X POST http://127.0.0.1:6069/v1/probes -d &#x27;{&quot;id&quot;:15977944886733033697,&quot;enabled&quot;:false}&#x27;</code></pre></div>
+<p>Switching off never needs approval, and it drops any pending request for that probe.</p>
+<h2 id="listing-probes">Listing probes</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>curl -s http://127.0.0.1:6069/v1/probes | jq</code></pre></div>
+<div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>{
+  &quot;status&quot;: &quot;ok&quot;, &quot;instance&quot;: &quot;pod-1&quot;, &quot;build_id&quot;: &quot;5fc0bd4f6ef1&quot;,
+  &quot;events_written&quot;: 143, &quot;dropped_events&quot;: 0, &quot;dropped_backoff&quot;: 0, &quot;rate_limited&quot;: 0,
+  &quot;output&quot;: &quot;/srv/api/events.jsonl&quot;, &quot;output_mode&quot;: &quot;separate&quot;,
+  &quot;probe_rate&quot;: 100, &quot;global_rate&quot;: 2000,
+  &quot;active&quot;: [
+    {&quot;id&quot;: 15977944886733033697, &quot;fields&quot;: [&quot;err&quot;, &quot;user&quot;], &quot;all_fields&quot;: false, &quot;rate&quot;: 50,
+     &quot;since&quot;: &quot;2026-12-25T10:00:00Z&quot;, &quot;by&quot;: &quot;otto (approved by bob)&quot;,
+     &quot;expires_at&quot;: &quot;2026-12-25T10:15:00Z&quot;, &quot;expires_in&quot;: &quot;14m12s&quot;}
+  ],
+  &quot;pending&quot;: [], &quot;require_approval&quot;: false
+}</code></pre></div>
+<h2 id="approvals">Approvals</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>curl -X POST https://pod-1:6069/v1/approvals -d &#x27;{&quot;id&quot;:15977944886733033697,&quot;approve&quot;:true}&#x27;</code></pre></div>
+<p>The approver must be an admin other than the requester. Requests expire after 15 minutes.</p>
+<h2 id="event-output">Event output</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>curl -s http://127.0.0.1:6069/v1/output
+curl -X POST http://127.0.0.1:6069/v1/output -d &#x27;{&quot;output&quot;:&quot;separate&quot;}&#x27;</code></pre></div>
+<p>Allowed values through the API: <code>stderr</code>, <code>stdout</code>, <code>separate</code>, or a file inside <code>DYNLOG_OUTPUT_DIR</code>. Events already queued go to the old destination first.</p>
+<h2 id="health-fields">Health fields</h2>
+<div class="table"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody><tr><td><code>instance</code></td><td>this copy&#x27;s name</td></tr><tr><td><code>build_id</code></td><td>the build ID compiled in by <code>dynlog build</code>; matches the manifest&#x27;s <code>build_id</code></td></tr><tr><td><code>build</code></td><td>Go version, module, version and VCS revision from the binary</td></tr><tr><td><code>events_written</code></td><td>events written so far</td></tr><tr><td><code>dropped_events</code></td><td>events dropped because the queue was full</td></tr><tr><td><code>dropped_backoff</code></td><td>events skipped while backing off a slow shared stream</td></tr><tr><td><code>rate_limited</code></td><td>times a probe or the global budget filled up for a second</td></tr><tr><td><code>probe_rate</code>, <code>global_rate</code></td><td>default per-probe rate and global rate</td></tr><tr><td><code>output</code>, <code>output_mode</code></td><td>event destination, <code>shared</code> or <code>separate</code></td></tr><tr><td><code>probe_list</code></td><td>when <code>DYNLOG_PROBES_SOURCE</code> is set: <code>source</code>, <code>poll</code>, <code>probes</code> (entries for this build), <code>last_read</code>, <code>error</code></td></tr></tbody></table></div>
+    </article>
+<nav class="pager"><a class="prev" href="fleet.html"><span>Previous</span>Many servers and AWS</a><a class="next" href="security.html"><span>Next</span>Security</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

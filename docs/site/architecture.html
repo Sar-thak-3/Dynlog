@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How it works · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html" class="active" aria-current="page">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="how-it-works">How it works</h1>
+<p>DynLog has three parts:</p>
+<div class="table"><table><thead><tr><th>Part</th><th>Where it lives</th><th>What it does</th></tr></thead><tbody><tr><td><strong>The instrumenter</strong></td><td><code>cmd/dynlog</code>, <code>compiler/</code></td><td>builds your service with probes added, and writes the manifest</td></tr><tr><td><strong>The runtime</strong></td><td><code>runtime/</code>, a library the generated code imports</td><td>gates, rate limits, encoding, output, control API, probe list</td></tr><tr><td><strong>The operator tools</strong></td><td><code>scripts/dl</code>, or <code>curl</code></td><td>find probes, switch them on and off, read events</td></tr></tbody></table></div>
+<figure><a href="../architecture.png"><img src="../architecture.png" alt="DynLog architecture diagram: build time, run time hot path and control path, operator tools"></a><figcaption>The three stages. Source: docs/architecture.drawio. The diagram predates the security and probe-list features, which are described below. Click to enlarge.</figcaption></figure>
+<h2 id="1-build-time">1. Build time</h2>
+<p><code>dynlog build</code> stands in for <code>go build</code>. It runs once per build of your service.</p>
+<ol><li><strong>Find the code to instrument.</strong> <code>go list -deps</code> lists the root package and every package it imports. DynLog keeps the packages in your own module and skips the standard library and third-party modules. <code>-include &#x27;&lt;regex&gt;&#x27;</code> narrows it further to matching function names.</li><li><strong>Rewrite each file in memory.</strong> <code>compiler.InstrumentFile</code> parses the file (<code>go/parser</code>), type-checks it (<code>go/types</code>) to name variable types, and changes the syntax tree (<code>go/ast</code>):<ul><li>the original function keeps its body, and a <strong>gate check</strong> goes in at the top;</li><li>a <strong>traced copy</strong> of the function is generated, with a probe before each supported statement;</li><li>a package-level <strong>gate variable</strong> registers the function and its probe IDs with the runtime at start-up.</li></ul></li><li><strong>Hand the copies to the Go compiler.</strong> The rewritten files go to a temporary directory. An <code>overlay.json</code> maps each original path to its rewritten copy, and <code>go build -overlay</code> compiles as if the files had those contents. Your files on disk are never written.</li><li><strong>Write the manifest</strong> next to the binary. For each probe it records the ID, function, file, line, column and the variables in scope.</li><li><strong>Stamp a build ID.</strong> A hash of the probes goes into both the manifest (<code>build_id</code>) and the binary, so tools can tell which manifest belongs to which running build.</li></ol>
+<h3 id="what-the-generated-code-looks-like">What the generated code looks like</h3>
+<p>Given this function:</p>
+<div class="code"><span class="lang">go</span><button class="copy" type="button">Copy</button><pre><code>func SignIn(email, password string) (*User, error) {
+	user, err := findUser(email)
+	if err != nil {
+		return nil, err
+	}
+	return user, nil
+}</code></pre></div>
+<p>the compiler sees this (real output, shortened to the first two probes):</p>
+<div class="code"><span class="lang">go</span><button class="copy" type="button">Copy</button><pre><code>import dynlogrt &quot;github.com/Sar-thak-3/Dynlog/runtime&quot;
+
+func SignIn(email, password string) (*User, error) {
+	if _dynlogGate_16640d466aa6f083.Enabled() {          // one atomic load
+		return _dynlogTraced_16640d466aa6f083(email, password)
+	}
+	user, err := findUser(email)                         // original body, untouched
+	if err != nil {
+		return nil, err
+	}
+	return user, nil
+}
+
+func _dynlogTraced_16640d466aa6f083(email, password string) (*User, error) {
+	_dynlogS := _dynlogGate_16640d466aa6f083.Load()      // this function&#x27;s active probes
+	if _dynlogS.On(0) {                                  // probe 0: before line 4
+		if _dynlogC := _dynlogS.Begin(0); _dynlogC != nil {
+			_dynlogC.Add(&quot;email&quot;, email)
+			_dynlogC.Add(&quot;password&quot;, password)
+			_dynlogC.Emit()
+		}
+	}
+	user, err := findUser(email)
+	if _dynlogS.On(1) {                                  // probe 1: before line 5
+		if _dynlogC := _dynlogS.Begin(1); _dynlogC != nil {
+			_dynlogC.Add(&quot;email&quot;, email)
+			_dynlogC.Add(&quot;err&quot;, err)
+			_dynlogC.Add(&quot;password&quot;, password)
+			_dynlogC.Add(&quot;user&quot;, user)
+			_dynlogC.Emit()
+		}
+	}
+	// ... probes 2 and 3
+	return user, nil
+}
+
+var _dynlogGate_16640d466aa6f083 = dynlogrt.RegisterFunction(
+	1613429162593677443,                                   // function ID
+	[]uint64{14714011718333616925, 14181677666123580370, // probe IDs, by index
+		2925894531640808301, 3982904537571905596})</code></pre></div>
+<p>Three points about this design:</p>
+<ul><li><strong>Two copies keep the common case fast.</strong> The original body is what the Go compiler optimizes for normal traffic. The traced copy, with all its probes, runs only while one of that function&#x27;s probes is on.</li><li><strong>A probe sits before a statement</strong>, so it sees the variables declared above it. To see <code>user</code> after <code>findUser</code>, use the probe on the next line.</li><li><strong>Every probe is a fixed index.</strong> <code>On(1)</code> means &quot;slot 1 of this function&#x27;s table&quot;: no hashing, no lookup by ID at run time.</li></ul>
+<p><strong>Probe IDs</strong> are a 64-bit FNV-1a hash of <code>file|function|line|column</code>. They&#x27;re stable for an unchanged file, but moving code changes them, so always use the manifest built with the binary you&#x27;re running.</p>
+<h2 id="2-run-time-the-hot-path">2. Run time: the hot path</h2>
+<p>Everything here runs in your own goroutines, inside your request handling. The rule is: <strong>never block, and never allocate when off.</strong></p>
+<div class="table"><table><thead><tr><th>Step</th><th>Code</th><th>What happens</th><th>Cost</th></tr></thead><tbody><tr><td><strong>Gate</strong></td><td><code>gate.Enabled()</code></td><td>each instrumented function has a <code>Gate</code>: an atomic pointer to a table of its active probes. <code>nil</code> means none, so the original body runs</td><td>one atomic load per call</td></tr><tr><td><strong>Load</strong></td><td><code>gate.Load()</code></td><td>the traced copy loads the table once on entry; a probe switched on mid-call takes effect on the next call</td><td>once per traced call</td></tr><tr><td><strong>On(i)</strong></td><td><code>s.On(i)</code></td><td>is probe <em>i</em> active, with rate budget left this second? One slot read and one flag compare; the Go compiler inlines it</td><td>well under 1 ns, even in loops</td></tr><tr><td><strong>Begin(i)</strong></td><td><code>s.Begin(i)</code></td><td>admission: per-probe rate limit (default 100 events/s), global limit (2,000/s) and queue space. If any check fails, <strong>no variable is evaluated or encoded</strong></td><td>a few atomic operations</td></tr><tr><td><strong>Add</strong></td><td><code>c.Add(&quot;x&quot;, x)</code></td><td>if <code>x</code> was selected, it&#x27;s encoded straight into a pooled buffer as JSON; unselected variables are skipped</td><td>about 320 ns for a typical struct</td></tr><tr><td><strong>Emit</strong></td><td><code>c.Emit()</code></td><td>puts the finished line on a buffered channel (1,024 events). If it&#x27;s full, the event is dropped and counted. <strong>It never waits</strong></td><td>one channel send</td></tr></tbody></table></div>
+<p>How each check stays O(1):</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>_dynlogGate_b252…   (package variable; its address is fixed when the program is linked)
+┌──────────────────────┐
+│ state: atomic pointer│──► nil                  ← no probe in this function is on
+└──────────────────────┘
+                       ──► FunctionState (exists only while a probe is on)
+                           probes: [ nil | *probeState | nil | nil ]
+                                     [0]       [1]       [2]   [3]</code></pre></div>
+<p><strong>The encoder</strong> writes JSON in one pass, caching per-type field information so struct reflection happens once per type. See <a href="capturing.html">What gets captured</a> for what it reads, how maps are kept safe, and its limits.</p>
+<p><strong>The recursion guard.</strong> Encoding an <code>error</code> calls its <code>Error()</code> method, which is your code and may itself be instrumented. While DynLog is inside such a call, every probe stands down, so an instrumented <code>Error()</code> can&#x27;t recurse until the stack overflows. A panic inside <code>Error()</code> is caught and encoded as a placeholder.</p>
+<h2 id="3-run-time-the-control-path">3. Run time: the control path</h2>
+<p>This path runs only when something changes, so it can afford a mutex and an allocation.</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>dl on auth.go:71 user,email
+   │  looks up auth.go:71 in the manifest → probe ID 1597…
+   ▼
+POST 127.0.0.1:6069/v1/probes  {&quot;id&quot;:1597…, &quot;enabled&quot;:true, &quot;fields&quot;:[&quot;user&quot;,&quot;email&quot;], &quot;ttl&quot;:&quot;15m&quot;}
+   │  control server: authentication, role check, audit record
+   ▼
+probe registry: active[1597…] = {fields, rate, expiry}
+   │  probeOwner[1597…] → the function that owns that probe
+   ▼
+refreshGate(): build a NEW table of that function&#x27;s active probes,
+   │           and atomically swap it into the function&#x27;s Gate
+   ▼
+the next call of that function sees the table → takes the traced copy → probe fires</code></pre></div>
+<p>The hot path only ever reads a table and never takes a lock. A change builds a new table and swaps a pointer, so readers see either the old table or the new one, never a half-updated one.</p>
+<p>Probes can be switched on from three places, all ending in the same registry:</p>
+<div class="table"><table><thead><tr><th>Source</th><th>How</th><th>Reaches</th></tr></thead><tbody><tr><td><code>DYNLOG_PROBES</code></td><td>comma-separated IDs at start-up</td><td>this process</td></tr><tr><td>the control API</td><td><code>POST /v1/probes</code>, <code>dl on</code></td><td>the process you call</td></tr><tr><td>the <a href="fleet.html">centralised probe list</a></td><td><code>DYNLOG_PROBES_SOURCE</code>, re-read every few seconds</td><td>every process that reads the list</td></tr></tbody></table></div>
+<p>At start-up, the runtime package&#x27;s <code>init</code> reads its settings, opens the event output and the audit log, reads the probe list, and starts the control server. A background clock updates the current second ten times a second, so rate checks never call <code>time.Now()</code>.</p>
+<h2 id="4-where-events-go">4. Where events go</h2>
+<p>A single writer goroutine takes events off the queue, writes them in batches through a 64 KB buffer, and flushes when the queue is momentarily empty. Under load, many events build up during one write, so the next flush writes them all with one system call.</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>request goroutine                         writer goroutine (one; starts with the first probe)
+─────────────────                         ───────────────────────────────────────────
+encode → pooled buffer
+Emit(): queue &lt;- pointer  ─────────────►  take it, copy into a 64 KB buffer, return the buffer to the pool
+        (full? drop and count)            take everything else already queued
+                                          queue empty → one write() system call
+                                                         │
+                                                         ▼
+                                     stderr / stdout (shared)   or   events.jsonl (separate)</code></pre></div>
+<div class="table"><table><thead><tr><th>Output</th><th>Mode</th><th>Destination</th></tr></thead><tbody><tr><td><code>stderr</code> (default) or <code>shared</code></td><td>shared</td><td>mixed into the application&#x27;s stderr</td></tr><tr><td><code>stdout</code></td><td>shared</td><td>mixed into the application&#x27;s stdout</td></tr><tr><td><code>separate</code></td><td>separate</td><td><code>./dynlog-events.jsonl</code> in the working directory</td></tr><tr><td>a path, e.g. <code>/var/log/app/dynlog.jsonl</code></td><td>separate</td><td>that file (append, mode 0600)</td></tr></tbody></table></div>
+<p>The output is chosen at build time (<code>dynlog build -output=</code>), at start-up (<code>DYNLOG_OUTPUT</code>), or while running (<code>POST /v1/output</code>, <code>dl output</code>); each later choice overrides the earlier one.</p>
+<div class="callout warning"><div class="callout-title">Warning</div><p><strong>Prefer <code>separate</code> where something else reads your service&#x27;s output.</strong> DynLog itself never blocks, but a shared stream has one reader. If it falls behind, the pipe fills, and then your application&#x27;s own log writes block. In testing, with stderr piped to a slow reader, a service fell from about 15,000 to 57 requests/s. In shared mode DynLog backs off (it pauses for a second after a flush slower than 50 ms), but it can&#x27;t fix a reader that is slow for every line. In Kubernetes, the container runtime reads stderr quickly, so stderr is fine there.</p></div>
+<p><code>main.main</code> gets a deferred <code>Flush()</code>, so short-lived programs write their last events before exiting. <code>Flush</code> waits at most 2 seconds; <code>os.Exit</code> and <code>log.Fatal</code> skip deferred calls.</p>
+<h2 id="what-it-costs">What it costs</h2>
+<div class="table"><table><thead><tr><th>Situation</th><th>Cost</th></tr></thead><tbody><tr><td>Function with no active probe</td><td>one atomic load per call (about 0.4 ns)</td></tr><tr><td>Inactive probe inside a function with an active probe</td><td>an inlined slice index and compare, no call</td></tr><tr><td>Active probe over its rate limit, or a full queue</td><td>a few atomic loads; nothing evaluated or encoded</td></tr><tr><td>Active probe within its limit</td><td>the selected variables are encoded once (about 320 ns for a typical struct)</td></tr><tr><td>Binary size</td><td>up to about +28% stripped, with every function instrumented</td></tr></tbody></table></div>
+<p>Measured on a real Gin + GORM + Postgres service with all 9,588 probes switched on: about 15,500 requests/s, the same as a normal build, because rate limits keep the output bounded. These numbers come from one machine and one service, not a guarantee; see <a href="reference.html#benchmarks">Benchmarks</a> to measure your own.</p>
+<h2 id="repository-layout">Repository layout</h2>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>cmd/dynlog/          CLI: dynlog build and dynlog test (package discovery, overlay, manifest, build ID)
+compiler/            the instrumenter: AST rewrite, probe placement, owned-map analysis
+runtime/             imported by instrumented code
+  runtime.go         gates, probe registry, TTLs, start-up configuration
+  capture.go         On / Begin / Add / Emit, rate limiters, clock
+  encode.go          single-pass JSON encoder, safe map reading
+  output.go          output modes, batching writer, backoff, Flush
+  control.go         control API: TLS, users and roles, approvals, audit log
+  source.go          centralised probe list: read, poll, reconcile
+scripts/dl           operator helper (bash + jq + curl)
+scripts/smoke.sh     end-to-end test
+examples/            sample programs
+docs/                README diagram and this site</code></pre></div>
+    </article>
+<nav class="pager"><a class="prev" href="getting-started.html"><span>Previous</span>Getting started</a><a class="next" href="dl.html"><span>Next</span>The dl helper</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

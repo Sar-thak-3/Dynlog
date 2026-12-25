@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roadmap and comparison · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html" class="active" aria-current="page">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="roadmap-and-comparison">Roadmap and comparison</h1>
+<h2 id="v2">v2</h2>
+<h3 id="1-conditional-probes">1. Conditional probes</h3>
+<p>Attach a condition when you switch a probe on, and it fires only when the condition is true:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl on services/auth.go:71 user,email --when &#x27;user.ID == 42&#x27;
+dl on handlers/order.go:118 order --when &#x27;order.Amount &gt; 10000 &amp;&amp; order.Status == &quot;failed&quot;&#x27;</code></pre></div>
+<p>The condition is sent to the running service like any other probe change, so you can follow one user&#x27;s or one order&#x27;s path through production traffic.</p>
+<h3 id="2-probes-inside-closures-and-inline-handlers">2. Probes inside closures and inline handlers</h3>
+<p>Function literals, including inline route handlers and goroutine bodies, will get the same gate check and traced copy as named functions:</p>
+<div class="code"><span class="lang">go</span><button class="copy" type="button">Copy</button><pre><code>r.GET(&quot;/login&quot;, func(c *gin.Context) {   // v2: probes on every line in here
+    ...
+})</code></pre></div>
+<h3 id="3-probes-inside-third-party-modules-and-the-standard-library-opt-in">3. Probes inside third-party modules and the standard library (opt-in)</h3>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dynlog build -include-module github.com/gin-gonic/gin -include-module gorm.io/gorm -o ./bin/api ./cmd/api</code></pre></div>
+<p>Packages the DynLog runtime itself depends on (<code>sync</code>, <code>time</code>, <code>runtime</code> and others) can never be instrumented.</p>
+<div class="callout note"><div class="callout-title">Note</div><p><code>--when</code> and <code>-include-module</code> are planned designs: they don&#x27;t exist yet. The centralised probe list, once planned for v2, is <a href="fleet.html">available now</a>.</p></div>
+<h2 id="compared-with-datadog-live-debugger">Compared with Datadog Live Debugger</h2>
+<p>Both let you switch on logging at a line of a running Go service and capture variables without writing log statements. They differ in how probes get in, where data goes, and maturity.</p>
+<div class="table"><table><thead><tr><th></th><th>Datadog Live Debugger (Go)</th><th>DynLog</th></tr></thead><tbody><tr><td>How probes get in</td><td>the Agent&#x27;s <code>system-probe</code> attaches to the running binary; needs the Agent on the host and Linux 5.17+ (most likely eBPF uprobes)</td><td>compiled in by <code>dynlog build</code></td></tr><tr><td>Rebuild needed</td><td>no, beyond Datadog&#x27;s Go SDK</td><td>yes, once</td></tr><tr><td>Cost when nothing is on</td><td>nothing added to your code</td><td>about 0.4 ns per function call, larger binary</td></tr><tr><td>Where it runs</td><td>Linux hosts with the Agent; not serverless</td><td>anywhere Go runs, including Fargate, macOS, Windows</td></tr><tr><td>Every instance, including new ones</td><td>Remote Configuration (pull, through the node Agent)</td><td>the centralised probe list (pull, through a ConfigMap, AppConfig or S3)</td></tr><tr><td>Conditions</td><td>yes</td><td>planned for v2</td></tr><tr><td>Sensitive-data redaction</td><td>built in</td><td>not yet</td></tr><tr><td>Interface</td><td>web UI on your source code</td><td>CLI and JSON lines</td></tr><tr><td>Where data goes</td><td>Datadog&#x27;s logs, billed as usage</td><td>your own stderr or file and log pipeline</td></tr><tr><td>Access control</td><td>Datadog organisation permissions</td><td>users and roles, two-person approval, local audit log</td></tr><tr><td>Status</td><td>commercial, supported</td><td>open source, experimental</td></tr></tbody></table></div>
+<p>The Datadog column comes from Datadog&#x27;s public documentation as of December 2026, which doesn&#x27;t describe Go&#x27;s internal mechanism or capture limits; check their current docs before relying on it.</p>
+<ul><li><a href="https://docs.datadoghq.com/dynamic_instrumentation/enabling/go">Datadog Live Debugger: enabling for Go</a></li><li><a href="https://docs.datadoghq.com/agent/guide/how_rc_works/">Datadog: How Remote Configuration works</a></li></ul>
+    </article>
+<nav class="pager"><a class="prev" href="limitations.html"><span>Previous</span>Limitations</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

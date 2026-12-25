@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html" class="active" aria-current="page">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="security">Security</h1>
+<p>The control API can switch on capture of any variable, and the probe list can do that in every copy of your service, so who may change them matters.</p>
+<h2 id="access-modes">Access modes</h2>
+<div class="table"><table><thead><tr><th>Setup</th><th>Settings</th><th>Who is the caller</th><th>Beyond loopback?</th></tr></thead><tbody><tr><td><strong>Local, open</strong> (default)</td><td><code>DYNLOG_ADDR=127.0.0.1:6069</code></td><td>everyone on the machine is <code>local</code>, an admin</td><td>no</td></tr><tr><td><strong>One shared token</strong></td><td><code>+ DYNLOG_TOKEN=…</code></td><td><code>token</code>, an admin</td><td>only with TLS</td></tr><tr><td><strong>Named users</strong></td><td><code>+ DYNLOG_USERS_FILE=/etc/dynlog/users</code></td><td>the user whose token matches</td><td>only with TLS</td></tr><tr><td><strong>Mutual TLS</strong></td><td><code>+ DYNLOG_TLS_CERT</code>, <code>DYNLOG_TLS_KEY</code>, <code>DYNLOG_TLS_CLIENT_CA</code></td><td>the client certificate&#x27;s common name</td><td>yes</td></tr></tbody></table></div>
+<p>A non-loopback address (for example <code>DYNLOG_ADDR=0.0.0.0:6069</code>) requires TLS <strong>and</strong> authentication. Otherwise the control API refuses to start and logs why.</p>
+<h2 id="tls-and-mutual-tls">TLS and mutual TLS</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>DYNLOG_ADDR=0.0.0.0:6069 \
+DYNLOG_TLS_CERT=/etc/dynlog/server.pem DYNLOG_TLS_KEY=/etc/dynlog/server.key \
+DYNLOG_TLS_CLIENT_CA=/etc/dynlog/clients-ca.pem \
+DYNLOG_USERS_FILE=/etc/dynlog/users \
+./bin/api</code></pre></div>
+<ul><li><code>DYNLOG_TLS_CERT</code> and <code>DYNLOG_TLS_KEY</code> serve HTTPS (TLS 1.2 or newer).</li><li><code>DYNLOG_TLS_CLIENT_CA</code> makes every client present a certificate signed by that CA. The certificate&#x27;s common name is the caller&#x27;s identity.</li><li>With mutual TLS and no users file, every certificate the CA signed is an admin.</li></ul>
+<p>From <code>dl</code>:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>export DYNLOG_URL=https://10.0.1.12:6069 DYNLOG_CACERT=ca.pem DYNLOG_CERT=me.pem DYNLOG_KEY=me.key
+dl active</code></pre></div>
+<h2 id="users-and-roles">Users and roles</h2>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code># /etc/dynlog/users: name role [token]
+otto    operator  9f8c2e…
+ada     admin     41be7a…
+bob     admin                # no token: can only sign in with a client certificate named &quot;bob&quot;</code></pre></div>
+<div class="table"><table><thead><tr><th>Role</th><th>Can</th></tr></thead><tbody><tr><td><code>viewer</code></td><td>read: health, probes, approvals, output</td></tr><tr><td><code>operator</code></td><td>also switch probes on and off</td></tr><tr><td><code>admin</code></td><td>also change the output and approve requests</td></tr></tbody></table></div>
+<p>Tokens are compared in constant time. Keep the users file readable only by the service&#x27;s user; tokens are stored as they are, not hashed.</p>
+<h2 id="approval">Approval</h2>
+<p>With <code>DYNLOG_REQUIRE_APPROVAL=true</code>, switching a probe on becomes a request (<code>202</code>). It takes effect only when an admin other than the requester approves it:</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>$ dl on main.go:14 order,total --ttl 3s          # otto, operator
+  pending   http://127.0.0.1:6071  (waiting for approval: a second admin runs &#x27;dl approve&#x27;)
+$ dl approve main.go:14                           # bob, admin
+  ok        http://127.0.0.1:6071</code></pre></div>
+<ul><li>Unapproved requests expire after 15 minutes.</li><li>Switching off never needs approval.</li><li>DynLog refuses to start the API with approval on unless it can tell people apart: a users file with at least two users, or mutual TLS.</li></ul>
+<h2 id="audit-log">Audit log</h2>
+<p>Every change, and every refused request, is written as one JSON line to <code>DYNLOG_AUDIT</code> (stderr by default, or a file). It&#x27;s written synchronously and never dropped.</p>
+<div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>{&quot;type&quot;:&quot;dynlog_audit&quot;,&quot;time&quot;:&quot;2026-12-25T10:00:01Z&quot;,&quot;instance&quot;:&quot;pod-1&quot;,&quot;action&quot;:&quot;probe_approved&quot;,&quot;who&quot;:&quot;bob&quot;,&quot;role&quot;:&quot;admin&quot;,&quot;remote&quot;:&quot;10.0.3.7:51122&quot;,&quot;probe_id&quot;:1827156547057047225,&quot;requested_by&quot;:&quot;otto&quot;,&quot;fields&quot;:[&quot;order&quot;,&quot;total&quot;],&quot;ttl&quot;:&quot;3s&quot;}</code></pre></div>
+<div class="table"><table><thead><tr><th>Action</th><th>When</th></tr></thead><tbody><tr><td><code>probe_on</code>, <code>probe_off</code></td><td>a probe switched on or off (through the API or the probe list)</td></tr><tr><td><code>probe_requested</code>, <code>probe_approved</code>, <code>probe_rejected</code></td><td>the approval flow</td></tr><tr><td><code>probe_expired</code></td><td>a TTL ran out</td></tr><tr><td><code>output</code></td><td>the event destination changed</td></tr><tr><td><code>denied</code></td><td>a refused request: not authenticated, wrong role, own approval, or a disallowed output</td></tr></tbody></table></div>
+<h2 id="ttls">TTLs</h2>
+<ul><li><code>dl on … --ttl 15m</code> (or <code>&quot;ttl&quot;:&quot;15m&quot;</code>) switches a probe off after 15 minutes.</li><li><code>DYNLOG_DEFAULT_TTL=30m</code> gives every probe without its own TTL a default. Probes from the centralised list use their <code>expires_at</code> instead.</li><li>Without either, a probe stays on until it&#x27;s switched off or the process restarts.</li></ul>
+<h2 id="output-destinations">Output destinations</h2>
+<p>Through the API, events can go to <code>stderr</code>, <code>stdout</code>, <code>separate</code>, or a file <strong>inside <code>DYNLOG_OUTPUT_DIR</code></strong>. Paths that leave the directory, including through symlinks, are refused. Without <code>DYNLOG_OUTPUT_DIR</code>, the API can&#x27;t name files at all. Start-up settings (<code>DYNLOG_OUTPUT</code>, <code>-output</code>) aren&#x27;t limited, because they come from whoever deploys the service.</p>
+<h2 id="the-centralised-probe-list">The centralised probe list</h2>
+<p>Anyone who can edit the list can switch on capture in every copy. Protect it where it lives: Kubernetes permissions on the ConfigMap (mapped from IAM on EKS), IAM on the S3 object or AppConfig profile. The list has no approval step of its own; if you need one, keep it in Git and change it through pull requests.</p>
+<h2 id="recommended-setups">Recommended setups</h2>
+<div class="table"><table><thead><tr><th>Environment</th><th>Recommendation</th></tr></thead><tbody><tr><td>your laptop</td><td>the default: loopback, open</td></tr><tr><td>a shared host</td><td>named users, <code>DYNLOG_DEFAULT_TTL</code>, an audit file</td></tr><tr><td>Kubernetes</td><td>loopback API plus <code>kubectl port-forward</code> (IAM decides access), or the centralised probe list; <code>DYNLOG_DEFAULT_TTL</code></td></tr><tr><td>across a network</td><td>mutual TLS with short-lived client certificates, named users, approval for production</td></tr></tbody></table></div>
+    </article>
+<nav class="pager"><a class="prev" href="api.html"><span>Previous</span>Control API</a><a class="next" href="reference.html"><span>Next</span>Reference</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

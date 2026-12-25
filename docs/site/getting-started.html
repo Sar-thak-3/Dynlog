@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Getting started · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html" class="active" aria-current="page">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="getting-started">Getting started</h1>
+<p>This page takes you from nothing to your first captured variables. Pick one of three routes:</p>
+<div class="table"><table><thead><tr><th>Route</th><th>Use it when</th></tr></thead><tbody><tr><td><a href="#try-the-example-in-this-repository">Try the example</a></td><td>you want to see DynLog work in two minutes</td></tr><tr><td><a href="#add-dynlog-to-your-service">Add DynLog to your service</a></td><td>you&#x27;re ready to use it on your own Go module</td></tr><tr><td><a href="#use-dl-build-without-touching-gomod">Use dl build with a local checkout</a></td><td>you want to try it on a service without editing its <code>go.mod</code></td></tr></tbody></table></div>
+<h2 id="requirements">Requirements</h2>
+<ul><li><strong>Go 1.23 or newer.</strong> <code>go get -tool</code> needs Go 1.24 or newer.</li><li><strong>A Go module</strong> for the service you want to instrument.</li><li><strong>For the <code>dl</code> helper:</strong> bash, <code>jq</code> and <code>curl</code>. For <code>--fleet</code> on Kubernetes, <code>kubectl</code>; for S3, the <code>aws</code> CLI.</li></ul>
+<h2 id="try-the-example-in-this-repository">Try the example in this repository</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>git clone https://github.com/Sar-thak-3/Dynlog.git &amp;&amp; cd Dynlog
+go run ./cmd/dynlog build -o ./bin/payment -include &#x27;^ProcessPayment$&#x27; ./examples/payment</code></pre></div>
+<p>This writes two files:</p>
+<div class="table"><table><thead><tr><th>File</th><th>What it is</th></tr></thead><tbody><tr><td><code>bin/payment</code></td><td>the instrumented program</td></tr><tr><td><code>bin/payment.dynlog.json</code></td><td>the manifest: every probe, its file and line, and the variables in scope</td></tr></tbody></table></div>
+<p><strong>Terminal A:</strong> start the program with its control API on. The demo delay leaves time to switch on a probe before <code>ProcessPayment</code> runs.</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>DYNLOG_ADDR=127.0.0.1:6069 DYNLOG_DEMO_DELAY=10s ./bin/payment</code></pre></div>
+<p><strong>Terminal B:</strong> find a probe where <code>balance</code> is in scope, and capture only <code>balance</code>.</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>PROBE_ID=$(jq -r &#x27;.probes[]
+  | select(.function == &quot;ProcessPayment&quot; and ([.variables[].name] | index(&quot;balance&quot;)))
+  | .id&#x27; ./bin/payment.dynlog.json | head -n 1)
+
+curl -X POST http://127.0.0.1:6069/v1/probes \
+  -H &#x27;Content-Type: application/json&#x27; \
+  -d &quot;{\&quot;id\&quot;:${PROBE_ID},\&quot;enabled\&quot;:true,\&quot;fields\&quot;:[\&quot;balance\&quot;]}&quot;</code></pre></div>
+<p>Terminal A prints an event. Only <code>balance</code> was read; no other variable was touched:</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>{&quot;type&quot;:&quot;dynlog_event&quot;,&quot;time&quot;:&quot;...&quot;,&quot;probe_id&quot;:11284641088239557528,&quot;instance&quot;:&quot;my-laptop&quot;,&quot;fields&quot;:{&quot;balance&quot;:4700}}</code></pre></div>
+<h2 id="add-dynlog-to-your-service">Add DynLog to your service</h2>
+<p><strong>1. Add the tool to your module.</strong> From your service&#x27;s directory:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>go get -tool github.com/Sar-thak-3/Dynlog/cmd/dynlog@main</code></pre></div>
+<p>This downloads DynLog&#x27;s source into the Go module cache (usually <code>~/go/pkg/mod</code>), not into your repository. It adds a <code>tool</code> line and a <code>require</code> line to your <code>go.mod</code>, so the generated code&#x27;s import of <code>github.com/Sar-thak-3/Dynlog/runtime</code> resolves. <code>go tool dynlog</code> compiles the CLI the first time you use it.</p>
+<p><strong>2. Build an instrumented binary.</strong></p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>go tool dynlog build -o ./bin/api -output=separate -include &#x27;^(Handle|Process)&#x27; ./cmd/api</code></pre></div>
+<div class="table"><table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody><tr><td><code>-o ./bin/api</code></td><td>the binary. The manifest goes next to it as <code>bin/api.dynlog.json</code></td></tr><tr><td><code>-output=separate</code></td><td>events go to their own file (<code>./dynlog-events.jsonl</code>) instead of stderr</td></tr><tr><td><code>-include &#x27;&lt;regex&gt;&#x27;</code></td><td>instrument only matching functions. Leave it out to instrument every function in your module</td></tr></tbody></table></div>
+<p><strong>3. Run it with the control API on.</strong></p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>DYNLOG_ADDR=127.0.0.1:6069 ./bin/api</code></pre></div>
+<p><strong>4. Switch on a probe</strong> with <a href="dl.html">the dl helper</a> (next section) or <code>curl</code>.</p>
+<div class="callout tip"><div class="callout-title">Tip</div><p>Start with <code>-include</code> on the packages you&#x27;re investigating. Instrumenting everything works, but it makes the binary larger (about +28% when every function is instrumented).</p></div>
+<h2 id="install-the-dl-helper">Install the dl helper</h2>
+<p><code>dl</code> is a bash script that turns <code>file:line</code> into probe IDs, calls the control API, and pretty-prints events. It lives in the DynLog repository:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>git clone https://github.com/Sar-thak-3/Dynlog.git ~/src/dynlog
+ln -s ~/src/dynlog/scripts/dl /usr/local/bin/dl
+dl                      # prints help</code></pre></div>
+<p>Run <code>dl</code> from your service&#x27;s directory. It finds the newest <code>./bin/*.dynlog.json</code> by itself; set <code>DYNLOG_MANIFEST</code> to use another.</p>
+<h2 id="use-dl-build-without-touching-gomod">Use dl build without touching go.mod</h2>
+<p><code>dl build</code> instruments a service using your local DynLog checkout and a temporary <code>go.work</code> file, so the service&#x27;s <code>go.mod</code> and <code>go.sum</code> stay unchanged:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl build ~/src/my-service ./cmd/server
+# → ~/src/my-service/bin/server-dynlog
+#   ~/src/my-service/bin/server-dynlog.dynlog.json
+#   events: ~/src/my-service/bin/dynlog-events.jsonl</code></pre></div>
+<p>The arguments are <code>dl build [--output &lt;mode&gt;] &lt;service-dir&gt; [go-package] [include-regex]</code>. The package defaults to <code>./cmd/server</code>, and events default to a separate file in <code>bin/</code>.</p>
+<h2 id="your-first-probe">Your first probe</h2>
+<p>With the service running (<code>DYNLOG_ADDR=127.0.0.1:6069 ./bin/server-dynlog</code>), open a second terminal in the service&#x27;s directory:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl where                           # instrumented files
+dl where services                  # functions under a folder
+dl where services/auth.go          # probe lines in a file, with their variables</code></pre></div>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>services/auth.go:68   (*AuthService).SignIn   ctx, email, password, s
+services/auth.go:71   (*AuthService).SignIn   ctx, email, password, s, user, err</code></pre></div>
+<p>Switch on the probe at line 71, capturing two variables, for 15 minutes:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl on services/auth.go:71 user,err --ttl 15m</code></pre></div>
+<p>Watch events in a third terminal:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl tail</code></pre></div>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>▶ services/auth.go:71 (*AuthService).SignIn  2026-12-25T10:15:42Z  @my-laptop
+{&quot;user&quot;:{&quot;ID&quot;:42,&quot;Email&quot;:&quot;you@example.com&quot;,&quot;Name&quot;:&quot;Asha&quot;},&quot;err&quot;:null}</code></pre></div>
+<p>Switch it off when you&#x27;re done:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl off services/auth.go:71</code></pre></div>
+<div class="callout warning"><div class="callout-title">Warning</div><p>Name the variables you want. With no list, every variable in scope is captured, including parameters like <code>password</code>. See <a href="limitations.html#data-safety">Data safety</a>.</p></div>
+<h2 id="next-steps">Next steps</h2>
+<ul><li><a href="architecture.html">How it works</a>: what the build did, and why switching a probe on is cheap.</li><li><a href="capturing.html">What gets captured</a>: probe placement, maps, limits and the event format.</li><li><a href="fleet.html">Many servers and AWS</a>: switching probes on in every pod.</li></ul>
+    </article>
+<nav class="pager"><a class="prev" href="index.html"><span>Previous</span>Overview</a><a class="next" href="architecture.html"><span>Next</span>How it works</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Many servers and AWS · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html" class="active" aria-current="page">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="many-servers-and-aws">Many servers and AWS</h1>
+<p>A service usually runs as several copies: pods in Kubernetes, ECS tasks, EC2 instances. The copies share an image and configuration, but <strong>each is a separate process with its own probes and its own events</strong>. A request reaches only one copy, so a probe has to be on in all of them, including copies started later by autoscaling, restarts or deploys.</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>                   ┌──► pod A   ← each copy decides for itself
+user requests ──►  ├──► pod B      whether a probe is on
+                   └──► pod C</code></pre></div>
+<p>DynLog has two ways to reach them all:</p>
+<div class="table"><table><thead><tr><th></th><th>The centralised probe list</th><th>Fan-out</th></tr></thead><tbody><tr><td>How</td><td>every copy reads one shared list</td><td><code>dl</code> calls each copy&#x27;s control API</td></tr><tr><td>Copies started later</td><td>✅ read the list at start-up</td><td>❌</td></tr><tr><td>Survives restarts</td><td>✅</td><td>❌</td></tr><tr><td>Speed</td><td>up to about a minute (Kubernetes ConfigMap), plus the poll interval</td><td>instant</td></tr><tr><td>Inbound port on each copy</td><td>none</td><td>the control API must be reachable</td></tr><tr><td>Use it for</td><td>&quot;log this everywhere for 30 minutes&quot;</td><td>a quick one-off</td></tr></tbody></table></div>
+<h2 id="the-centralised-probe-list">The centralised probe list</h2>
+<p>Every copy reads one shared list at start-up and again every <code>DYNLOG_PROBES_POLL</code> (default <code>10s</code>), and switches its probes on and off to match. You change the list once, with <code>dl … --fleet</code>.</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>          you:  dl on services/auth.go:71 user,email --ttl 30m --fleet
+                         │  writes the list ONCE
+                         ▼
+          ┌──────────────────────────────────────┐
+          │  probes.json  (one shared copy)      │
+          │  ConfigMap / AppConfig / S3 / file   │
+          └──────────────────────────────────────┘
+             ▲          ▲          ▲          ▲
+        read at start-up, then every DYNLOG_PROBES_POLL
+             │          │          │          │
+           pod A      pod B      pod C     pod D (new: reads it at start → probe on)</code></pre></div>
+<h3 id="the-list-format">The list format</h3>
+<div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>{&quot;probes&quot;: [
+  {&quot;id&quot;: 15977944886733033697, &quot;build&quot;: &quot;5fc0bd4f6ef1&quot;,
+   &quot;fields&quot;: [&quot;user&quot;, &quot;email&quot;], &quot;rate&quot;: 50,
+   &quot;expires_at&quot;: &quot;2026-12-25T10:30:00Z&quot;,
+   &quot;location&quot;: &quot;services/auth.go:71&quot;, &quot;function&quot;: &quot;SignIn&quot;}
+]}</code></pre></div>
+<div class="table"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody><tr><td><code>id</code></td><td>the probe, from the manifest</td></tr><tr><td><code>build</code></td><td>optional. Only binaries with this build ID apply the entry, so during a rolling deploy old and new pods never apply each other&#x27;s probes</td></tr><tr><td><code>fields</code>, <code>rate</code></td><td>as in <code>dl on</code>. <code>name!</code> works too</td></tr><tr><td><code>expires_at</code></td><td>optional absolute time. A copy that starts later runs the probe only for the time left. Without it, the probe stays on while it&#x27;s listed</td></tr><tr><td><code>location</code>, <code>function</code></td><td>for people reading the list; DynLog ignores them</td></tr></tbody></table></div>
+<p><code>dl on … --fleet</code> fills all of these in from the manifest for you.</p>
+<h3 id="how-the-list-behaves">How the list behaves</h3>
+<ul><li><strong>New copies are covered.</strong> A copy reads the list during start-up, before its first request.</li><li><strong>The list wins for the probes it lists.</strong> A listed probe that someone switches off through the API comes back on at the next read. To stop it everywhere, remove it from the list.</li><li><strong>Probes switched on through the API that aren&#x27;t in the list are left alone.</strong></li><li><strong>A missing or broken list changes nothing.</strong> The copy keeps its current probes, logs the error once, and shows it in <code>/health</code> under <code>probe_list</code>.</li><li><strong>Every change is audited.</strong> Each copy writes <code>probe_on</code> and <code>probe_off</code> with <code>&quot;who&quot;:&quot;probe list&quot;</code>.</li><li><strong>Pods only read the list.</strong> The API never writes to it, and pods have no permission to change it. Only <code>dl --fleet</code> (or whoever edits the list) changes it.</li></ul>
+<h2 id="on-aws-eks-a-configmap">On AWS EKS: a ConfigMap</h2>
+<p>A ConfigMap isn&#x27;t a pod or a service: it&#x27;s a small piece of data stored in the cluster&#x27;s own database (etcd), which AWS runs for you on EKS. The <strong>kubelet</strong>, Kubernetes&#x27; agent that already runs on every node, copies it into each pod as a file and keeps that file up to date. Nothing new runs in your cluster.</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>EKS control plane (run by AWS)          EC2 worker nodes
+  API server ── etcd                      kubelet ──writes file──► pod A: /etc/dynlog/probes.json
+                 └─ ConfigMap  ──watch──► kubelet ──writes file──► pod B: /etc/dynlog/probes.json
+                    &quot;dynlog-probes&quot;                                  │
+                                                     DynLog re-reads it every 10s</code></pre></div>
+<h3 id="step-1-connect-kubectl">Step 1: connect kubectl</h3>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>aws eks update-kubeconfig --region ap-south-1 --name my-cluster
+kubectl get pods -n prod</code></pre></div>
+<h3 id="step-2-allow-the-right-people-to-edit-the-list">Step 2: allow the right people to edit the list</h3>
+<div class="code"><span class="lang">yaml</span><button class="copy" type="button">Copy</button><pre><code>apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: dynlog-probes-editor, namespace: prod }
+rules:
+  - apiGroups: [&quot;&quot;]
+    resources: [configmaps]
+    resourceNames: [dynlog-probes]
+    verbs: [get, update, patch]
+  - apiGroups: [&quot;&quot;]
+    resources: [configmaps]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: dynlog-probes-editors, namespace: prod }
+subjects:
+  - { kind: Group, name: dynlog-operators, apiGroup: rbac.authorization.k8s.io }
+roleRef: { kind: Role, name: dynlog-probes-editor, apiGroup: rbac.authorization.k8s.io }</code></pre></div>
+<p>Link your developers&#x27; IAM role to that group with an EKS access entry (or the older <code>aws-auth</code> ConfigMap):</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>aws eks create-access-entry --cluster-name my-cluster \
+  --principal-arn arn:aws:iam::123456789012:role/Developers \
+  --kubernetes-groups dynlog-operators</code></pre></div>
+<h3 id="step-3-mount-the-list-in-your-deployment">Step 3: mount the list in your Deployment</h3>
+<div class="code"><span class="lang">yaml</span><button class="copy" type="button">Copy</button><pre><code>spec:
+  containers:
+    - name: api
+      image: …/api:1.4.2-dynlog                 # built with dynlog build
+      env:
+        - { name: DYNLOG_PROBES_SOURCE, value: /etc/dynlog/probes.json }
+        - { name: DYNLOG_INSTANCE, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+      volumeMounts:
+        - { name: dynlog, mountPath: /etc/dynlog }       # a directory: NOT subPath
+  volumes:
+    - name: dynlog
+      configMap: { name: dynlog-probes, optional: true } # pods start before the first dl --fleet</code></pre></div>
+<div class="callout warning"><div class="callout-title">Warning</div><p>Mount the ConfigMap as a directory. Kubernetes never updates <code>subPath</code> mounts or environment variables taken from a ConfigMap, so pods would never see changes.</p></div>
+<h3 id="step-4-keep-the-manifest-of-each-image">Step 4: keep the manifest of each image</h3>
+<p><code>dl</code> needs the manifest from the same <code>dynlog build</code> as the running image. Have CI upload it next to the image tag (for example <code>s3://builds/api/1.4.2/api.dynlog.json</code>), or copy it into the image and fetch it with <code>kubectl cp</code>.</p>
+<h3 id="step-5-switch-probes-on-and-off">Step 5: switch probes on and off</h3>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>export DYNLOG_FLEET=configmap:prod/dynlog-probes DYNLOG_MANIFEST=./api.dynlog.json
+dl on services/auth.go:71 user,email --ttl 30m --fleet   # every pod, now and future
+dl active --fleet                                         # what the list says
+dl off services/auth.go:71 --fleet
+dl off-all --fleet</code></pre></div>
+<p><code>dl</code> reads the ConfigMap, adds or removes your entry, and writes it back with <code>kubectl apply</code>. The first write creates the ConfigMap. You can also edit it directly with <code>kubectl edit configmap dynlog-probes -n prod</code>, or keep it in Git and let Argo CD or Flux apply it (then pick one way per environment: Argo CD with self-heal reverts direct edits).</p>
+<h3 id="step-6-check-that-it-arrived">Step 6: check that it arrived</h3>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>kubectl get configmap dynlog-probes -n prod -o jsonpath=&#x27;{.data.probes\.json}&#x27;   # stored (immediately)
+kubectl exec -n prod deploy/api -- cat /etc/dynlog/probes.json                     # in a pod (within about a minute)
+kubectl port-forward -n prod deploy/api 6069:6069 &amp;                                # needs DYNLOG_ADDR=127.0.0.1:6069
+curl -s localhost:6069/health | jq .probe_list                                     # applied (within the poll interval)</code></pre></div>
+<div class="table"><table><thead><tr><th>Step</th><th>Typical time</th></tr></thead><tbody><tr><td><code>dl … --fleet</code> → stored in etcd</td><td>under a second</td></tr><tr><td>etcd → kubelet → file in every pod</td><td>seconds, up to about 1–2 minutes</td></tr><tr><td>DynLog notices</td><td>up to the poll interval (10s)</td></tr></tbody></table></div>
+<div class="callout note"><div class="callout-title">Note</div><p>Two people editing the list at the same moment: the last write wins. Run <code>dl active --fleet</code> afterwards to check. With EKS control-plane audit logging on, every ConfigMap change is recorded in CloudWatch with the editor&#x27;s IAM identity.</p></div>
+<h2 id="on-ecs-or-ec2">On ECS or EC2</h2>
+<p>There&#x27;s no kubelet, so something else delivers the list:</p>
+<ul><li><strong>AWS AppConfig:</strong> run the AppConfig Agent as a sidecar and point DynLog at it: <code>DYNLOG_PROBES_SOURCE=http://localhost:2772/applications/&lt;app&gt;/environments/&lt;env&gt;/configurations/&lt;profile&gt;</code>. Publish the list as a new AppConfig version.</li><li><strong>S3:</strong> <code>DYNLOG_FLEET=s3://bucket/dynlog/probes.json</code> for <code>dl</code> (it uses the <code>aws</code> CLI), and give each copy a URL it can read.</li><li><strong>Your own HTTPS endpoint:</strong> set <code>DYNLOG_PROBES_SOURCE_TOKEN</code> to send <code>Authorization: Bearer &lt;token&gt;</code>.</li></ul>
+<p>DynLog reads files and plain HTTP itself, so it needs no AWS SDK.</p>
+<h2 id="fan-out-to-the-copies-running-now">Fan-out to the copies running now</h2>
+<p>For a one-off, send each command to every copy&#x27;s control API:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>export DYNLOG_URL=https://10.0.1.12:6069,https://10.0.1.13:6069
+export DYNLOG_CACERT=ca.pem DYNLOG_CERT=me.pem DYNLOG_KEY=me.key
+dl on services/auth.go:71 user,email --ttl 15m</code></pre></div>
+<p>On EKS you can also keep the control API on loopback and reach each pod with <code>kubectl port-forward</code>. Access is then controlled by your IAM role and the <code>pods/portforward</code> permission, and the API is never on the network:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>for p in $(kubectl get pods -n prod -l app=api -o name); do
+  port=$((port + 1)); kubectl port-forward -n prod &quot;$p&quot; &quot;$((16000 + port)):6069&quot; &gt;/dev/null &amp;
+  urls+=&quot;http://127.0.0.1:$((16000 + port)),&quot;
+done
+sleep 2; DYNLOG_URL=&quot;${urls%,}&quot; dl on services/auth.go:71 user --ttl 15m</code></pre></div>
+<p>A <code>404 probe … is not in this binary</code> from one copy usually means it still runs an older build. <code>GET /health</code> shows each copy&#x27;s <code>build_id</code>.</p>
+<h2 id="collecting-events">Collecting events</h2>
+<p>Every event carries <code>instance</code>, so all copies can be searched together.</p>
+<ul><li><strong>Shared mode:</strong> events go to stderr, which your log pipeline already ships (Fluent Bit or Container Insights → CloudWatch Logs).</li><li><strong>Separate mode:</strong> point the shipper at the event file.</li></ul>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>fields @timestamp, instance, fields.user.ID
+| filter type = &quot;dynlog_event&quot; and probe_id = 15977944886733033697
+| sort @timestamp desc</code></pre></div>
+    </article>
+<nav class="pager"><a class="prev" href="capturing.html"><span>Previous</span>What gets captured</a><a class="next" href="api.html"><span>Next</span>Control API</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overview · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html" class="active" aria-current="page">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="dynlog">DynLog</h1>
+<p><strong>Turn on logging at any line of a running Go service and capture the variables in scope there: no log statements in your code, no redeploy.</strong></p>
+<p>You build your service once with <code>dynlog build</code> instead of <code>go build</code>. While it runs, you pick a line, for example <code>dl on services/auth.go:71 user,email</code>, and DynLog starts writing that line&#x27;s variables as JSON events. When you&#x27;re done, you switch it off. Your source files are never modified.</p>
+<div class="callout warning"><div class="callout-title">Warning</div><p>DynLog is experimental. It works end to end and has been load-tested on a real service, but read <a href="limitations.html">Limitations</a> before pointing it at production traffic or personal data.</p></div>
+<div class="cards">
+<a class="card" href="getting-started.html"><strong>Getting started</strong><span>Install DynLog and capture your first variables in five minutes.</span></a>
+<a class="card" href="architecture.html"><strong>How it works</strong><span>Build-time instrumentation, the hot path, the control path and output.</span></a>
+<a class="card" href="dl.html"><strong>The dl helper</strong><span>Find probe lines, switch them on and off, read events.</span></a>
+<a class="card" href="fleet.html"><strong>Many servers and AWS</strong><span>Every pod, including new ones, through one shared probe list.</span></a>
+<a class="card" href="security.html"><strong>Security</strong><span>TLS, users and roles, approvals, audit log, TTLs.</span></a>
+<a class="card" href="reference.html"><strong>Reference</strong><span>Every flag, setting, endpoint and file format.</span></a>
+</div>
+<h2 id="why-dynlog">Why DynLog</h2>
+<p>When something goes wrong in production, the information you need is usually a variable at a specific line: the user that was loaded, the error that came back, the amount that was calculated. Normally you&#x27;d add a log statement, get it reviewed, deploy, wait for the problem to happen again, then remove the log statement and deploy again.</p>
+<p>With DynLog the log statement is already there, switched off, at every line:</p>
+<ul><li><strong>No code changes:</strong> probes are added at build time, and your source files stay untouched.</li><li><strong>No redeploy:</strong> switching a probe on or off takes effect on the next call of that function.</li><li><strong>Only what you ask for:</strong> you name the variables to capture; nothing else is read or encoded.</li><li><strong>Bounded cost:</strong> rate limits, a bounded queue and size limits mean a probe can&#x27;t flood your logs or slow your requests.</li><li><strong>Your logs, your pipeline:</strong> events are JSON lines on stderr or in a file, collected like any other log. No agent, no vendor.</li></ul>
+<h2 id="how-it-works-in-one-minute">How it works, in one minute</h2>
+<ol><li><strong>At build time</strong>, DynLog rewrites a copy of each function and adds a <em>probe</em> before each statement: a tiny check that can capture the variables in scope at that point. It writes a <em>manifest</em> listing every probe (file, line, variables). The rewritten files reach the Go compiler through <code>go build -overlay</code>, so your files on disk stay untouched.</li><li><strong>At run time</strong>, every probe starts switched off. A function with no active probe runs its original code, after one atomic load to check that.</li><li><strong>When you switch a probe on</strong>, through a small HTTP API or a shared probe list, that function starts taking its instrumented path. At that one line, the selected variables are encoded as JSON and handed to a background writer. Your request never waits for output.</li></ol>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl where services/auth.go               # which lines have probes, which variables
+dl on services/auth.go:71 user,email --ttl 15m
+dl tail                                 # events, pretty-printed
+dl off services/auth.go:71</code></pre></div>
+<div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>{&quot;type&quot;:&quot;dynlog_event&quot;,&quot;time&quot;:&quot;2026-12-25T10:15:42.123456Z&quot;,&quot;probe_id&quot;:15977944886733033697,&quot;instance&quot;:&quot;api-7d9f-x2k&quot;,&quot;fields&quot;:{&quot;email&quot;:&quot;you@example.com&quot;,&quot;user&quot;:{&quot;ID&quot;:42,&quot;Email&quot;:&quot;you@example.com&quot;}}}</code></pre></div>
+<h2 id="what-it-costs">What it costs</h2>
+<p>Measured on a real Gin + GORM + Postgres service on a developer laptop, with <strong>all 9,588 of its probes switched on</strong> under HTTP load:</p>
+<div class="table"><table><thead><tr><th></th><th>Before optimization</th><th>Now</th></tr></thead><tbody><tr><td>Throughput, all probes on</td><td>about 400 req/s (37× slower)</td><td>about 15,500 req/s (same as a normal build)</td></tr><tr><td>Encoding one event</td><td>2,943 ns, 74 allocations</td><td>about 320 ns, 1 allocation</td></tr><tr><td>Inactive probe in a loop</td><td></td><td>about 0.4 ns per iteration</td></tr><tr><td>Binary size (stripped, every function instrumented)</td><td>+52%</td><td>+28%</td></tr></tbody></table></div>
+<p>See <a href="architecture.html#what-it-costs">What it costs</a> for what each number means.</p>
+    </article>
+<nav class="pager"><a class="next" href="getting-started.html"><span>Next</span>Getting started</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

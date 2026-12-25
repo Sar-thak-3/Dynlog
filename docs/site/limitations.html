@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Limitations · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html" class="active" aria-current="page">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="limitations">Limitations</h1>
+<p>DynLog is experimental. This page lists what it can&#x27;t do yet and what can go wrong. Items marked <em>planned</em> are on the <a href="roadmap.html">roadmap</a>.</p>
+<h2 id="before-you-use-it-the-short-list">Before you use it: the short list</h2>
+<ol><li><strong>Use <code>name!</code> only for values no other goroutine writes.</strong> It turns off map protection, and a wrong <code>!</code> can crash the process.</li><li><strong>Always name the variables you want.</strong> Without a list, every variable in scope is captured, secrets included.</li><li><strong>Keep the control API on localhost, or secure it</strong> with named users or mutual TLS, and set <code>DYNLOG_DEFAULT_TTL</code>.</li><li><strong>Use <code>separate</code> output</strong> wherever something slow reads your service&#x27;s stdout or stderr.</li><li><strong>Use the manifest built with the binary you&#x27;re running.</strong> Probe IDs change when code moves.</li></ol>
+<h2 id="process-safety">Process safety</h2>
+<ul><li><strong>Maps are protected by default</strong> (see <a href="capturing.html#maps-are-read-safely">maps</a>), but the process can still crash if you write <code>name!</code> for a map that&#x27;s shared, or if a struct&#x27;s mutex doesn&#x27;t actually guard its map (code writes it without the lock, which is already a data race).</li><li><strong>Other values can be read while they change.</strong> Strings, slices and struct fields read during a concurrent write may be stale or half-updated. In structs with a mutex, DynLog reads under the lock or reads only single-word values. In structs without one, values are read as they are.</li><li><strong>Your <code>Error()</code> methods run during capture.</strong> Panics are recovered, recursion is prevented, and <code>Error()</code> isn&#x27;t called while DynLog holds one of your locks. One deadlock remains possible: a probe inside a locked section that captures an <code>error</code> variable whose <code>Error()</code> takes the same lock. Leave <code>err</code> out on such lines.</li><li><strong><code>os.Exit</code> and <code>log.Fatal</code> lose the last events</strong>, because they skip deferred calls.</li></ul>
+<h2 id="data-safety">Data safety</h2>
+<ul><li><strong>No redaction yet.</strong> Unexported struct fields are skipped, but exported ones (<code>Password</code>, <code>Token</code>) are captured as they are, and capturing with no list includes every parameter.</li><li><strong>Values are truncated</strong> at the limits in the <a href="reference.html#limits-and-timings">Reference</a>.</li></ul>
+<h2 id="control-api-and-probe-list">Control API and probe list</h2>
+<ul><li><strong>Open by default on loopback:</strong> anyone on the machine is an admin until you configure users or mutual TLS.</li><li><strong>Tokens are plain text</strong> in the users file. Mutual TLS keeps no secrets on the server.</li><li><strong>No certificate revocation:</strong> use short-lived client certificates.</li><li><strong>The probe list is only as protected as where it lives,</strong> and has no approval step of its own. Changes take up to about a minute (ConfigMap) plus the poll interval to arrive.</li><li><strong>The list wins</strong> for the probes it lists; remove a probe from the list to stop it everywhere.</li><li><strong>The audit log is local</strong> to each copy: ship it with your normal logs.</li><li><strong>No per-user quotas;</strong> the global rate limit caps total output.</li><li><strong>No conditional probes</strong> (<code>only when user.ID == 42</code>), <em>planned</em>.</li></ul>
+<h2 id="what-can-and-cant-be-probed">What can and can&#x27;t be probed</h2>
+<ul><li><strong>Statement boundaries only:</strong> not inside expressions.</li><li><strong>A probe sees the state before its statement.</strong></li><li><strong>Not instrumented:</strong> closures and inline handlers (<em>planned</em>), <code>init</code> functions, functions with <code>//go:linkname</code>, <code>//go:nosplit</code>, <code>//go:systemstack</code> or <code>//go:wasmexport</code>, cgo files.</li><li><strong>Only your own module:</strong> not the standard library or third-party modules (opt-in <em>planned</em>).</li><li><strong>One root package per build.</strong> Multi-module workspaces and unusual build systems are lightly tested.</li><li><strong>New lines need a rebuild:</strong> probes are compiled in.</li></ul>
+<h2 id="behaviour-you-might-not-expect">Behaviour you might not expect</h2>
+<ul><li><strong>A probe switched on doesn&#x27;t affect calls already running.</strong> A long-running function, like a worker loop, sees it only on its next call.</li><li><strong>Stack traces show shifted line numbers</strong> in instrumented functions, because DynLog doesn&#x27;t emit <code>//line</code> directives yet. While probes are active, <code>_dynlogTraced_…</code> frames appear too.</li><li><strong>Type names in the manifest are best effort.</strong></li></ul>
+<h2 id="performance-and-resources">Performance and resources</h2>
+<ul><li><strong>Binary size grows:</strong> about +28% stripped with every function instrumented. Use <code>-include</code>.</li><li><strong>Compiler optimizations can change.</strong> The gate check and traced copy can affect inlining. Measure under real load.</li><li><strong>Rate limits refill on whole-second boundaries,</strong> so a probe can emit its full budget at the end of one second and again at the start of the next.</li><li><strong>Queue memory:</strong> up to about 64 MB in the worst case (1,024 events of 64 KB); typical events are a few hundred bytes.</li><li><strong>Dropped events are counted, not reported:</strong> check <code>/health</code>.</li></ul>
+<h2 id="output-and-operations">Output and operations</h2>
+<ul><li><strong>A shared stream couples you to its reader:</strong> a slow reader blocks your application&#x27;s own logging.</li><li><strong>The event file is never rotated.</strong> External <code>logrotate</code> must use <code>copytruncate</code>.</li></ul>
+<h2 id="build-and-tooling">Build and tooling</h2>
+<ul><li><strong>Go 1.23+</strong> (Go 1.24+ for <code>go get -tool</code>).</li><li><strong>Tested mainly on macOS and Linux.</strong> Windows hasn&#x27;t been tested.</li><li><strong><code>dl</code> needs bash, <code>jq</code> and <code>curl</code>;</strong> <code>--fleet</code> needs <code>kubectl</code> or the <code>aws</code> CLI.</li></ul>
+    </article>
+<nav class="pager"><a class="prev" href="reference.html"><span>Previous</span>Reference</a><a class="next" href="roadmap.html"><span>Next</span>Roadmap and comparison</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

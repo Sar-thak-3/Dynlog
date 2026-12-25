@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reference · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html" class="active" aria-current="page">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="reference">Reference</h1>
+<h2 id="dynlog-build">dynlog build</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dynlog build [flags] &lt;single-go-package&gt;</code></pre></div>
+<div class="table"><table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody><tr><td><code>-o &lt;path&gt;</code></td><td>output binary (default <code>./dynlog-app</code>). The manifest goes next to it as <code>&lt;path&gt;.dynlog.json</code></td></tr><tr><td><code>-manifest &lt;path&gt;</code></td><td>write the manifest somewhere else</td></tr><tr><td><code>-include &lt;regex&gt;</code></td><td>instrument only functions whose names match (default: all)</td></tr><tr><td><code>-output &lt;value&gt;</code></td><td>default event destination compiled into the binary: <code>stderr</code>, <code>stdout</code>, <code>separate</code> or a file path</td></tr><tr><td><code>-ldflags</code>, <code>-trimpath</code>, <code>-tags</code></td><td>passed to <code>go build</code></td></tr><tr><td><code>-runtime-import &lt;path&gt;</code></td><td>runtime import path (default <code>github.com/Sar-thak-3/Dynlog/runtime</code>)</td></tr></tbody></table></div>
+<h2 id="dynlog-test">dynlog test</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dynlog test [-include &lt;regex&gt;] [-tags …] [-manifest …] -- &lt;go test flags&gt; &lt;single-go-package&gt;</code></pre></div>
+<p>Runs <code>go test</code> against instrumented source, for example to benchmark the overhead.</p>
+<h2 id="environment-variables">Environment variables</h2>
+<p>Read by the instrumented binary at start-up.</p>
+<div class="table"><table><thead><tr><th>Variable</th><th>Default</th><th>Meaning</th></tr></thead><tbody><tr><td><code>DYNLOG_ADDR</code></td><td>unset: no control API</td><td>control API address. Non-loopback needs TLS and authentication</td></tr><tr><td><code>DYNLOG_TOKEN</code></td><td>unset</td><td>one shared bearer token (identity <code>token</code>, role admin)</td></tr><tr><td><code>DYNLOG_USERS_FILE</code></td><td>unset</td><td>named users: <code>name role [token]</code> per line</td></tr><tr><td><code>DYNLOG_TLS_CERT</code>, <code>DYNLOG_TLS_KEY</code></td><td>unset</td><td>serve the control API over HTTPS</td></tr><tr><td><code>DYNLOG_TLS_CLIENT_CA</code></td><td>unset</td><td>require client certificates signed by this CA</td></tr><tr><td><code>DYNLOG_REQUIRE_APPROVAL</code></td><td><code>false</code></td><td>probe activations wait for a second admin</td></tr><tr><td><code>DYNLOG_AUDIT</code></td><td><code>stderr</code></td><td>where audit records go: <code>stderr</code>, <code>stdout</code> or a file</td></tr><tr><td><code>DYNLOG_OUTPUT</code></td><td>build default, else <code>stderr</code></td><td>event destination</td></tr><tr><td><code>DYNLOG_OUTPUT_DIR</code></td><td>unset</td><td>the only directory the API may send event files to</td></tr><tr><td><code>DYNLOG_RATE</code></td><td><code>100</code></td><td>default events per second for each probe</td></tr><tr><td><code>DYNLOG_GLOBAL_RATE</code></td><td><code>2000</code></td><td>events per second across all probes</td></tr><tr><td><code>DYNLOG_DEFAULT_TTL</code></td><td>unset: no expiry</td><td>TTL for probes switched on without one</td></tr><tr><td><code>DYNLOG_PROBES</code></td><td>unset</td><td>comma-separated probe IDs to switch on at start-up, capturing everything</td></tr><tr><td><code>DYNLOG_PROBES_SOURCE</code></td><td>unset</td><td>the centralised probe list: a file path or an <code>http(s)://</code> URL</td></tr><tr><td><code>DYNLOG_PROBES_POLL</code></td><td><code>10s</code></td><td>how often to re-read the list (at least <code>1s</code>)</td></tr><tr><td><code>DYNLOG_PROBES_SOURCE_TOKEN</code></td><td>unset</td><td>bearer token sent when the list is a URL</td></tr><tr><td><code>DYNLOG_INSTANCE</code></td><td>host name</td><td>this copy&#x27;s name, in every event and audit record</td></tr></tbody></table></div>
+<h2 id="manifest-format">Manifest format</h2>
+<p><code>dynlog build</code> writes <code>&lt;binary&gt;.dynlog.json</code>:</p>
+<div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>{
+  &quot;schema_version&quot;: 1,
+  &quot;generator&quot;: &quot;dynlog-mvp&quot;,
+  &quot;build_id&quot;: &quot;5fc0bd4f6ef1&quot;,
+  &quot;package&quot;: &quot;example.com/api/cmd/api&quot;,
+  &quot;packages&quot;: [&quot;example.com/api/cmd/api&quot;, &quot;example.com/api/services&quot;],
+  &quot;build_mode&quot;: &quot;statement-boundary&quot;,
+  &quot;probes&quot;: [
+    {&quot;id&quot;: 15977944886733033697, &quot;function&quot;: &quot;(*AuthService).SignIn&quot;,
+     &quot;file&quot;: &quot;services/auth.go&quot;, &quot;line&quot;: 71, &quot;column&quot;: 2, &quot;boundary&quot;: &quot;before_statement&quot;,
+     &quot;variables&quot;: [{&quot;name&quot;: &quot;email&quot;, &quot;type&quot;: &quot;string&quot;}, {&quot;name&quot;: &quot;tags&quot;, &quot;type&quot;: &quot;map[string]int&quot;, &quot;owned&quot;: true}]}
+  ]
+}</code></pre></div>
+<p>Type names are best effort: each file is type-checked on its own, so some types may be missing or shown as <code>invalid type</code>.</p>
+<h2 id="formats">Formats</h2>
+<div class="table"><table><thead><tr><th>Format</th><th>Where documented</th></tr></thead><tbody><tr><td>events</td><td><a href="capturing.html#the-event-format">The event format</a></td></tr><tr><td>audit records</td><td><a href="security.html#audit-log">Audit log</a></td></tr><tr><td>the centralised probe list</td><td><a href="fleet.html#the-list-format">The list format</a></td></tr><tr><td>health and probe listings</td><td><a href="api.html#health-fields">Control API</a></td></tr><tr><td>users file</td><td><a href="security.html#users-and-roles">Users and roles</a></td></tr></tbody></table></div>
+<h2 id="limits-and-timings">Limits and timings</h2>
+<div class="table"><table><thead><tr><th>Limit</th><th>Value</th></tr></thead><tbody><tr><td>event queue</td><td>1,024 events (full: dropped and counted)</td></tr><tr><td>per event</td><td>64 KB, 64 variables, 2,048 nodes</td></tr><tr><td>per value</td><td>16 KB, depth 5, 32 elements per collection, 512 characters per string</td></tr><tr><td>writer buffer</td><td>64 KB; shared-mode backoff pauses 1 s after a flush slower than 50 ms</td></tr><tr><td><code>Flush()</code> at exit</td><td>waits at most 2 s</td></tr><tr><td>control API</td><td>4 KB request bodies, 5 s timeout</td></tr><tr><td>approval requests</td><td>expire after 15 minutes</td></tr><tr><td>probe list</td><td>1 MiB; first read during start-up (2 s timeout for URLs), then every poll (5 s timeout)</td></tr></tbody></table></div>
+<h2 id="benchmarks">Benchmarks</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>go test ./... &amp;&amp; go test -race ./... &amp;&amp; go vet ./...
+bash ./scripts/smoke.sh          # end to end; needs curl and jq
+bash ./scripts/benchmark.sh      # plain vs. instrumented builds of examples/payment
+go test -bench . ./runtime       # each cost level, from an inactive probe to a full capture</code></pre></div>
+<p>To compare by hand with <code>benchstat</code>:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>go test -run &#x27;^$&#x27; -bench &#x27;^BenchmarkProcessPayment$&#x27; -benchmem -count=10 ./examples/payment &gt; baseline.txt
+go run ./cmd/dynlog test -include &#x27;^ProcessPayment$&#x27; -- -run &#x27;^$&#x27; -bench &#x27;^BenchmarkProcessPayment$&#x27; -benchmem -count=10 ./examples/payment &gt; selective.txt 2&gt;&amp;1
+benchstat baseline.txt selective.txt</code></pre></div>
+<p>Microbenchmarks aren&#x27;t enough to validate a service: run it under representative concurrent load and compare throughput and p50/p95/p99 latency.</p>
+    </article>
+<nav class="pager"><a class="prev" href="security.html"><span>Previous</span>Security</a><a class="next" href="limitations.html"><span>Next</span>Limitations</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

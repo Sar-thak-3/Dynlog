@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What gets captured · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html">The dl helper</a>
+<a href="capturing.html" class="active" aria-current="page">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="what-gets-captured">What gets captured</h1>
+<h2 id="where-probes-are">Where probes are</h2>
+<ul><li><strong>Before each statement.</strong> A probe sits immediately before a supported statement: an assignment, a call, an <code>if</code>, a <code>return</code>. You can&#x27;t probe inside an expression.</li><li><strong>It sees the state before its statement.</strong> A probe on <code>user, err := findUser(email)</code> sees <code>email</code> but not <code>user</code>. Use the next line to see the result.</li><li><strong>Variables in scope.</strong> Parameters, named results, the receiver, and locals declared above the probe in the same or an enclosing block, including <code>if</code>, <code>for</code>, <code>switch</code> and <code>select</code> variables.</li></ul>
+<div class="code"><span class="lang">go</span><button class="copy" type="button">Copy</button><pre><code>user, err := findUser(email)   // line 10: probe runs BEFORE this → no user, no err yet
+if err != nil {                // line 11: probe here → user and err are set</code></pre></div>
+<p><strong>Not instrumented:</strong></p>
+<ul><li>closures and function literals, including inline handlers like <code>r.GET(&quot;/x&quot;, func(c *gin.Context) {…})</code> (planned for <a href="roadmap.html">v2</a>);</li><li><code>init</code> functions;</li><li>functions with <code>//go:linkname</code>, <code>//go:nosplit</code>, <code>//go:systemstack</code> or <code>//go:wasmexport</code>;</li><li>cgo files;</li><li>code outside your own module: the standard library and third-party modules (opt-in planned for v2).</li></ul>
+<h2 id="what-the-encoder-reads">What the encoder reads</h2>
+<div class="table"><table><thead><tr><th>Value</th><th>Shown as</th></tr></thead><tbody><tr><td>numbers, booleans, strings</td><td>as they are (strings cut at 512 characters)</td></tr><tr><td>structs</td><td>exported fields only. Unexported fields are skipped</td></tr><tr><td>pointers</td><td>followed (cycles become <code>&quot;&lt;cycle&gt;&quot;</code>)</td></tr><tr><td>slices, arrays</td><td>up to 32 elements</td></tr><tr><td>maps</td><td>contents only when DynLog knows reading is safe; otherwise their size. See below</td></tr><tr><td><code>time.Time</code>, <code>time.Duration</code></td><td>readable strings</td></tr><tr><td><code>error</code></td><td>its <code>Error()</code> text (or its type name while DynLog holds one of your locks)</td></tr><tr><td><code>context.Context</code></td><td><code>&quot;&lt;context&gt;&quot;</code></td></tr><tr><td>channels, functions, <code>sync</code>, <code>sync/atomic</code>, <code>reflect</code>, <code>unsafe</code> types</td><td>placeholders</td></tr><tr><td><code>sync.Map</code></td><td>its contents (Go 1.24 and newer)</td></tr></tbody></table></div>
+<p>Limits per event: depth 5, 32 elements per collection, 2,048 nodes, 16 KB per value, 64 KB per event, 64 variables. A variable that would push the event past its size limit is left out.</p>
+<div class="callout warning"><div class="callout-title">Warning</div><p><strong>Exported fields are captured as they are.</strong> A <code>Password</code> or <code>Token</code> field on a struct ends up in the event, and capturing with no variable list includes every parameter. DynLog has no redaction yet: always name the variables you want, and don&#x27;t probe authentication or payment code with real user data.</p></div>
+<h2 id="maps-are-read-safely">Maps are read safely</h2>
+<p>If one goroutine reads a Go map while another writes it, the Go runtime stops the whole process (<code>fatal error: concurrent map iteration and map write</code>), and <code>recover()</code> can&#x27;t catch it. DynLog doesn&#x27;t take your application&#x27;s locks, so it reads a map&#x27;s contents only when it knows that&#x27;s safe:</p>
+<div class="table"><table><thead><tr><th>Case</th><th>Example</th><th>Event shows</th></tr></thead><tbody><tr><td><strong>Default</strong></td><td>a parameter <code>params map[string]string</code>, a map in a struct with no mutex</td><td><code>{&quot;$map&quot;: 2}</code>: the size only, which is always safe to read</td></tr><tr><td><strong>Owned</strong> (decided at build time)</td><td><code>tags := map[string]int{}</code>, then only <code>tags[k] = v</code>, <code>len(tags)</code>, <code>range tags</code></td><td>full contents. The manifest and <code>dl where</code> mark it <code>owned</code></td></tr><tr><td><strong>Guarded</strong>: a field of a struct that has a <code>sync.Mutex</code> or <code>sync.RWMutex</code>, reached through a pointer</td><td><code>s *Service{mu sync.Mutex; Sessions map[...]}</code></td><td>DynLog calls <code>TryLock()</code> (or <code>TryRLock()</code>), which never waits. Free: full contents, then it unlocks. Busy: <code>{&quot;$map&quot;: 1200, &quot;locked&quot;: true}</code>, and the struct&#x27;s other strings and slices become their lengths</td></tr><tr><td><strong><code>sync.Map</code></strong></td><td><code>var cache sync.Map</code></td><td>full contents (Go 1.24+)</td></tr><tr><td><strong>You vouch for it</strong></td><td><code>dl on auth.go:12 params!</code></td><td>full contents, including maps nested inside. If you&#x27;re wrong, the process can crash</td></tr></tbody></table></div>
+<p><strong>When is a local map &quot;owned&quot;?</strong> It&#x27;s declared once in the function, created there (<code>make</code>, a literal, or <code>var m map[K]V</code>), and only used through element access, <code>len</code>, <code>delete</code>, <code>clear</code>, <code>range</code>, comparisons or <code>return</code>. Passing it to a function, assigning it, storing it in a struct, taking its address or using it in a closure all make it not owned.</p>
+<p><strong>Why never wait for a lock?</strong> A probe often sits inside the locked section (<code>s.mu.Lock(); …probe…</code>). Go mutexes can&#x27;t be locked twice by the same goroutine, so waiting would hang that request forever. With <code>TryLock</code>, a busy lock just means a summary for that event. Inside a locked section, <code>s!</code> is safe: no one else can write while this goroutine holds the lock.</p>
+<p><strong>When a map shows only its size:</strong></p>
+<div class="table"><table><thead><tr><th>Situation</th><th>Fix</th></tr></thead><tbody><tr><td>it&#x27;s a parameter</td><td><code>name!</code> if you know it&#x27;s per-request</td></tr><tr><td>a local map passed to a function, assigned or captured by a closure</td><td><code>name!</code>, or probe inside the function it was passed to</td></tr><tr><td>a map returned by a function call</td><td><code>name!</code></td></tr><tr><td>a map inside an owned map</td><td><code>outer!</code></td></tr><tr><td>a map field of a struct with no mutex</td><td><code>name!</code></td></tr><tr><td>the struct&#x27;s lock is held right now (always the case inside its locked section)</td><td><code>name!</code> inside the section; otherwise the next event usually gets the lock</td></tr><tr><td>the guarding mutex is elsewhere (package-level, or in a parent struct)</td><td><code>name!</code> on a line that holds that lock</td></tr><tr><td>the struct was captured by value, so its mutex is a copy</td><td>capture a pointer, or <code>name!</code></td></tr><tr><td>a <code>sync.Map</code> on Go 1.23</td><td>build with Go 1.24+</td></tr></tbody></table></div>
+<h2 id="the-event-format">The event format</h2>
+<p>One JSON object per line:</p>
+<div class="code"><span class="lang">json</span><button class="copy" type="button">Copy</button><pre><code>{&quot;type&quot;:&quot;dynlog_event&quot;,&quot;time&quot;:&quot;2026-12-25T10:15:42.123456Z&quot;,&quot;probe_id&quot;:15977944886733033697,&quot;instance&quot;:&quot;api-7d9f-x2k&quot;,&quot;fields&quot;:{&quot;user&quot;:{&quot;ID&quot;:42,&quot;Email&quot;:&quot;you@example.com&quot;,&quot;Tags&quot;:{&quot;$map&quot;:3}},&quot;err&quot;:null}}</code></pre></div>
+<div class="table"><table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody><tr><td><code>type</code></td><td>always <code>dynlog_event</code>, so you can filter events out of mixed logs</td></tr><tr><td><code>time</code></td><td>UTC, RFC 3339 with nanoseconds</td></tr><tr><td><code>probe_id</code></td><td>look it up in the manifest for file, line and function (<code>dl tail</code> does this)</td></tr><tr><td><code>instance</code></td><td><code>DYNLOG_INSTANCE</code>, or the host name (the pod name in Kubernetes)</td></tr><tr><td><code>fields</code></td><td>the captured variables</td></tr></tbody></table></div>
+<p>Placeholders you may see: <code>&quot;&lt;cycle&gt;&quot;</code>, <code>&quot;&lt;max-depth&gt;&quot;</code>, <code>&quot;&lt;max-items&gt;&quot;</code>, <code>&quot;&lt;max-bytes&gt;&quot;</code>, <code>&quot;&lt;truncated&gt;&quot;</code>, <code>&quot;&lt;locked&gt;&quot;</code>, <code>&quot;&lt;capture-error&gt;&quot;</code>, <code>{&quot;$map&quot;: N}</code>, <code>{&quot;$len&quot;: N, &quot;locked&quot;: true}</code>, <code>{&quot;$sync_map&quot;: true}</code>.</p>
+    </article>
+<nav class="pager"><a class="prev" href="dl.html"><span>Previous</span>The dl helper</a><a class="next" href="fleet.html"><span>Next</span>Many servers and AWS</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

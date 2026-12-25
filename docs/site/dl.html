@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The dl helper · DynLog documentation</title>
+<meta name="description" content="DynLog: turn on logging at any line of a running Go service, with no log statements and no redeploy.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="menu" type="button" aria-label="Show navigation" aria-expanded="false">&#9776;</button>
+  <a class="brand" href="index.html">DynLog <span>docs</span></a>
+  <a class="repo" href="https://github.com/Sar-thak-3/Dynlog">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="Documentation">
+<div class="nav-group"><div class="nav-title">Introduction</div>
+<a href="index.html">Overview</a>
+<a href="getting-started.html">Getting started</a>
+<a href="architecture.html">How it works</a>
+</div>
+<div class="nav-group"><div class="nav-title">Using DynLog</div>
+<a href="dl.html" class="active" aria-current="page">The dl helper</a>
+<a href="capturing.html">What gets captured</a>
+<a href="fleet.html">Many servers and AWS</a>
+</div>
+<div class="nav-group"><div class="nav-title">Operating</div>
+<a href="api.html">Control API</a>
+<a href="security.html">Security</a>
+</div>
+<div class="nav-group"><div class="nav-title">Reference</div>
+<a href="reference.html">Reference</a>
+<a href="limitations.html">Limitations</a>
+<a href="roadmap.html">Roadmap and comparison</a>
+</div>
+  </nav>
+  <main class="content">
+    <article>
+<h1 id="the-dl-helper">The dl helper</h1>
+<p><code>dl</code> wraps the manifest, the control API and the shared probe list, so you work with <code>file:line</code> instead of probe IDs. It&#x27;s a bash script that needs <code>jq</code> and <code>curl</code>. Run it from your service&#x27;s directory; <code>dl</code> with no arguments prints help.</p>
+<h2 id="finding-probe-lines-dl-where">Finding probe lines: dl where</h2>
+<div class="table"><table><thead><tr><th>Command</th><th>Shows</th></tr></thead><tbody><tr><td><code>dl where</code></td><td>instrumented files</td></tr><tr><td><code>dl where &lt;folder&gt;</code></td><td>functions under a folder, with their probe line ranges</td></tr><tr><td><code>dl where &lt;file&gt;</code></td><td>every probe line in the file, with the variables in scope</td></tr><tr><td><code>dl where &lt;file&gt;:&lt;line&gt;</code></td><td>the probe at (or after) that line</td></tr><tr><td><code>dl where &lt;function-regex&gt;</code></td><td>probe lines of matching functions</td></tr></tbody></table></div>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>$ dl where services/auth.go
+services/auth.go:68   (*AuthService).SignIn   ctx, email, password, s
+services/auth.go:71   (*AuthService).SignIn   ctx, email, password, s, user, err
+services/auth.go:74   (*AuthService).SignIn   ctx, email, password, s, tags (owned), user, err</code></pre></div>
+<p><code>(owned)</code> marks a map the compiler proved is local to the function, so its contents are captured in full. See <a href="capturing.html#maps-are-read-safely">maps</a>.</p>
+<p>If a line has no probe (a blank line, a closing brace), <code>dl</code> uses the next probe in the file and tells you.</p>
+<h2 id="switching-probes-on-and-off">Switching probes on and off</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl on &lt;file&gt;:&lt;line&gt; [var1,var2,...] [rate] [--ttl 15m] [--fleet]
+dl off &lt;file&gt;:&lt;line&gt; [--fleet]
+dl off-all [--fleet]</code></pre></div>
+<div class="table"><table><thead><tr><th>Part</th><th>Meaning</th></tr></thead><tbody><tr><td><code>var1,var2</code></td><td>variables to capture. They must be in scope at that line; <code>dl</code> checks against the manifest. Leave it out to capture everything (you&#x27;ll get a warning)</td></tr><tr><td><code>name!</code></td><td>read every map inside that variable without protection. Only for values no other goroutine writes; see <a href="capturing.html#maps-are-read-safely">maps</a></td></tr><tr><td><code>rate</code></td><td>maximum events per second for this line (default 100)</td></tr><tr><td><code>--ttl 15m</code></td><td>switch it off automatically after that long (<code>30s</code>, <code>15m</code>, <code>2h</code>, <code>1h30m</code>)</td></tr><tr><td><code>--fleet</code></td><td>change the <a href="fleet.html">shared probe list</a> instead of calling servers, which reaches every copy of the service, including ones started later</td></tr></tbody></table></div>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>$ dl on services/auth.go:71 user,err --ttl 15m
+ON  services/auth.go:71  (*AuthService).SignIn  capturing: user,err  rate: default  ttl: 15m
+  ok        http://127.0.0.1:6069</code></pre></div>
+<h2 id="seeing-whats-on-dl-active">Seeing what&#x27;s on: dl active</h2>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>$ dl active
+pod-1  events written: 143  dropped (queue full): 0  rate-limit hits: 0
+  services/auth.go:71  (*AuthService).SignIn  user,err  100/s  expires in 14m12s  otto</code></pre></div>
+<p>Each line shows the location, the captured variables, the rate, the time left and who switched it on. <code>dl active --fleet</code> shows the shared probe list instead.</p>
+<h2 id="reading-events-dl-tail-and-dl-pretty">Reading events: dl tail and dl pretty</h2>
+<p><code>dl tail</code> asks the running service which file it writes to, and follows it pretty-printed:</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>$ dl tail
+following /srv/api/bin/dynlog-events.jsonl
+▶ services/auth.go:71 (*AuthService).SignIn  2026-12-25T10:15:42Z  @pod-1
+{&quot;user&quot;:{&quot;ID&quot;:42,&quot;Email&quot;:&quot;you@example.com&quot;},&quot;err&quot;:null}</code></pre></div>
+<p>If events go to stderr (shared mode), pipe the service&#x27;s output through <code>dl pretty</code> instead. It passes your application&#x27;s own lines through unchanged and formats DynLog&#x27;s:</p>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>./bin/server-dynlog 2&gt;&amp;1 | dl pretty</code></pre></div>
+<h2 id="changing-the-output-dl-output">Changing the output: dl output</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl output                    # where events go now
+dl output separate           # switch to ./dynlog-events.jsonl, without restarting
+dl output stderr</code></pre></div>
+<p>Through the control API, files are allowed only inside the service&#x27;s <code>DYNLOG_OUTPUT_DIR</code>. See <a href="security.html#output-destinations">Security</a>.</p>
+<h2 id="approvals">Approvals</h2>
+<p>When a service requires approval (<code>DYNLOG_REQUIRE_APPROVAL=true</code>), <code>dl on</code> answers <code>pending</code>, and a second admin decides:</p>
+<div class="table"><table><thead><tr><th>Command</th><th>Does</th></tr></thead><tbody><tr><td><code>dl pending</code></td><td>lists requests waiting for approval</td></tr><tr><td><code>dl approve &lt;file&gt;:&lt;line&gt;</code></td><td>approves (must be an admin other than the requester)</td></tr><tr><td><code>dl reject &lt;file&gt;:&lt;line&gt;</code></td><td>rejects</td></tr></tbody></table></div>
+<h2 id="talking-to-several-servers">Talking to several servers</h2>
+<p><code>DYNLOG_URL</code> accepts a comma-separated list. Every command runs on each server and prints one line per server:</p>
+<div class="code"><span class="lang">text</span><button class="copy" type="button">Copy</button><pre><code>$ DYNLOG_URL=https://10.0.1.12:6069,https://10.0.1.13:6069 dl on services/auth.go:71 user --ttl 15m
+ON  services/auth.go:71  (*AuthService).SignIn  capturing: user  rate: default  ttl: 15m
+  ok        https://10.0.1.12:6069
+  FAILED    https://10.0.1.13:6069  HTTP 404: probe 1597… is not in this binary (instance api-old-x2k): …</code></pre></div>
+<p>This reaches the servers running now. To include servers started later, use <code>--fleet</code>; see <a href="fleet.html">Many servers and AWS</a>.</p>
+<h2 id="building-dl-build">Building: dl build</h2>
+<div class="code"><span class="lang">bash</span><button class="copy" type="button">Copy</button><pre><code>dl build [--output &lt;mode&gt;] &lt;service-dir&gt; [go-package] [include-regex]</code></pre></div>
+<p>Builds <code>&lt;service-dir&gt;/bin/&lt;package-name&gt;-dynlog</code> and its manifest using your local DynLog checkout and a temporary <code>go.work</code>, so the service&#x27;s <code>go.mod</code> isn&#x27;t touched. Events default to <code>&lt;service-dir&gt;/bin/dynlog-events.jsonl</code>.</p>
+<h2 id="settings">Settings</h2>
+<div class="table"><table><thead><tr><th>Variable</th><th>Default</th><th>Meaning</th></tr></thead><tbody><tr><td><code>DYNLOG_MANIFEST</code></td><td>newest <code>./bin/*.dynlog.json</code></td><td>the manifest to use</td></tr><tr><td><code>DYNLOG_URL</code></td><td><code>http://127.0.0.1:6069</code></td><td>control API address; comma-separated for several servers</td></tr><tr><td><code>DYNLOG_TOKEN</code></td><td>unset</td><td>bearer token</td></tr><tr><td><code>DYNLOG_CACERT</code></td><td>unset</td><td>CA certificate to verify an <code>https://</code> control API</td></tr><tr><td><code>DYNLOG_CERT</code>, <code>DYNLOG_KEY</code></td><td>unset</td><td>client certificate and key, for mutual TLS</td></tr><tr><td><code>DYNLOG_EVENTS</code></td><td><code>./bin/dynlog-events.jsonl</code></td><td>event file for <code>dl tail</code> when the service can&#x27;t be asked</td></tr><tr><td><code>DYNLOG_FLEET</code></td><td>unset</td><td>the shared probe list for <code>--fleet</code>: <code>configmap:&lt;namespace&gt;/&lt;name&gt;</code>, <code>s3://&lt;bucket&gt;/&lt;key&gt;</code> or a file path</td></tr></tbody></table></div>
+    </article>
+<nav class="pager"><a class="prev" href="architecture.html"><span>Previous</span>How it works</a><a class="next" href="capturing.html"><span>Next</span>What gets captured</a></nav>
+    <footer>DynLog is open source: <a href="https://github.com/Sar-thak-3/Dynlog">github.com/Sar-thak-3/Dynlog</a>. These pages are generated by <code>docs/site/build.py</code>.</footer>
+  </main>
+  <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ul id="toc"></ul></aside>
+</div>
+<script src="site.js"></script>
+</body>
+</html>
